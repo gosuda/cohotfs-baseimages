@@ -114,7 +114,7 @@ RUN set -eux; \
     rm -f /tmp/uv.tar.gz; \
     chmod -R a+rX /opt/toolchains/node /opt/toolchains/uv; \
     /opt/toolchains/node/bin/node -v; \
-    /opt/toolchains/node/bin/npm -v; \
+    PATH="/opt/toolchains/node/bin:${PATH}" /opt/toolchains/node/bin/npm -v; \
     /opt/toolchains/uv/bin/uv --version; \
     /opt/toolchains/uv/bin/uvx --version
 

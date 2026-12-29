@@ -270,6 +270,14 @@ jobs:
             r_agents="${IN_AGENTS}"
           fi
 
+          # Bootstrap full build when no stable base image has been promoted yet.
+          if [[ "${EVENT_NAME}" == "push" && "${r_base}" != "true" ]]; then
+            if ! docker manifest inspect "${IMAGE_PREFIX}/base:stable" >/dev/null 2>&1; then
+              echo "stable base image not yet published; escalating push build to full tier cascade"
+              r_base="true"
+            fi
+          fi
+
           # Enforce downward tier cascade invariants.
           if [[ "${r_base}" == "true" ]]; then
             r_go="true"
