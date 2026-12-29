@@ -1,0 +1,212 @@
+# syntax=docker/dockerfile:1.7
+# Build context must be the repository root so images/dev-agents/ is accessible.
+
+ARG BASE_IMAGE=ghcr.io/gosuda/cohotfs-baseimages/dev-cli:stable
+FROM ${BASE_IMAGE}
+
+ARG TARGETARCH
+ARG AGENTS_LOCK_SHA256=""
+
+LABEL org.opencontainers.image.source="https://github.com/gosuda/cohotfs-baseimages" \
+      org.opencontainers.image.title="cohotfs-baseimages/dev-agents" \
+      org.opencontainers.image.description="Optional Tier 3 template layer for pinned coding agent CLIs" \
+      org.opencontainers.image.licenses="MIT"
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+COPY images/dev-agents/ /tmp/agents-src/
+
+RUN set -euo pipefail; \
+    ZERO_SHA="0000000000000000000000000000000000000000000000000000000000000000"; \
+    verify_sha256() { \
+      local file="$1" expected="$2" label="$3"; \
+      if [[ ! "${expected}" =~ ^[0-9a-f]{64}$ ]] || [[ "${expected}" == "${ZERO_SHA}" ]]; then \
+        echo "invalid or placeholder sha256 for ${label}" >&2; \
+        exit 1; \
+      fi; \
+      local actual; \
+      actual="$(sha256sum "${file}" | awk '{print $1}')"; \
+      if [[ "${actual}" != "${expected}" ]]; then \
+        echo "sha256 mismatch for ${label}: expected ${expected}, got ${actual}" >&2; \
+        exit 1; \
+      fi; \
+    }; \
+    validate_rel_path() { \
+      local p="$1" label="$2"; \
+      if [[ -z "${p}" || "${p}" == /* || ! "${p}" =~ ^[A-Za-z0-9._/-]+$ ]] || \
+         printf '%s' "${p}" | grep -Eq '(^|/)\.\.(/|$)'; then \
+        echo "unsafe relative path for ${label}: ${p}" >&2; \
+        exit 1; \
+      fi; \
+    }; \
+    validate_https_url() { \
+      local u="$1" label="$2"; \
+      if [[ ! "${u}" =~ ^https://[^[:space:][:cntrl:]]+$ ]]; then \
+        echo "invalid https url for ${label}: ${u}" >&2; \
+        exit 1; \
+      fi; \
+    }; \
+    mkdir -p /opt/toolchains/agents/bin /opt/toolchains/agents/npm/bin; \
+    install -m 0644 /tmp/agents-src/agents.lock.json /opt/toolchains/agents/agents.lock.json; \
+    LOCK_FILE="/opt/toolchains/agents/agents.lock.json"; \
+    if [[ -n "${AGENTS_LOCK_SHA256}" ]]; then \
+      verify_sha256 "${LOCK_FILE}" "${AGENTS_LOCK_SHA256}" "agents.lock.json"; \
+    fi; \
+    jq -e '.schema == 1 and (.npm | type == "array") and (.pypi | type == "array") and (.binaries | type == "array")' "${LOCK_FILE}" >/dev/null; \
+    while IFS= read -r item; do \
+      name="$(printf '%s' "${item}" | jq -er '.name')"; \
+      lockfile="$(printf '%s' "${item}" | jq -er '.lockfile')"; \
+      lockfile_sha="$(printf '%s' "${item}" | jq -er '.lockfile_sha256')"; \
+      pkg_json="$(printf '%s' "${item}" | jq -r '.package_json // ""')"; \
+      pkg_json_sha="$(printf '%s' "${item}" | jq -er '.package_json_sha256')"; \
+      if [[ ! "${name}" =~ ^(@[a-z0-9._-]+/)?[a-z0-9._-]+$ ]]; then \
+        echo "invalid npm agent name: ${name}" >&2; exit 1; \
+      fi; \
+      validate_rel_path "${lockfile}" "npm.lockfile(${name})"; \
+      if [[ -z "${pkg_json}" ]]; then \
+        pkg_json="$(dirname "${lockfile}")/package.json"; \
+        pkg_json="${pkg_json#./}"; \
+      fi; \
+      validate_rel_path "${pkg_json}" "npm.package_json(${name})"; \
+      src_lock="/tmp/agents-src/${lockfile}"; \
+      src_pkg="/tmp/agents-src/${pkg_json}"; \
+      [[ -f "${src_lock}" && ! -L "${src_lock}" ]]; \
+      [[ -f "${src_pkg}" && ! -L "${src_pkg}" ]]; \
+      verify_sha256 "${src_lock}" "${lockfile_sha}" "npm lockfile (${name})"; \
+      verify_sha256 "${src_pkg}" "${pkg_json_sha}" "npm package.json (${name})"; \
+      slug="$(printf '%s' "${name}" | tr '@/.' '___')"; \
+      prefix="/opt/toolchains/agents/npm/${slug}"; \
+      mkdir -p "${prefix}"; \
+      install -m 0644 "${src_pkg}" "${prefix}/package.json"; \
+      install -m 0644 "${src_lock}" "${prefix}/package-lock.json"; \
+      ( \
+        cd "${prefix}"; \
+        NPM_CONFIG_CACHE=/tmp/npm-cache npm ci --ignore-scripts --no-audit --no-fund \
+      ); \
+      if [[ -d "${prefix}/node_modules/.bin" ]]; then \
+        for bin_entry in "${prefix}/node_modules/.bin/"*; do \
+          [[ -e "${bin_entry}" ]] || continue; \
+          bin_name="$(basename "${bin_entry}")"; \
+          if [[ ! "${bin_name}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then \
+            echo "unsafe npm bin name: ${bin_name}" >&2; exit 1; \
+          fi; \
+          ln -sfn "${bin_entry}" "/opt/toolchains/agents/npm/bin/${bin_name}"; \
+        done; \
+      fi; \
+      rm -rf /tmp/npm-cache; \
+    done < <(jq -c '.npm[]' "${LOCK_FILE}"); \
+    if [[ "$(jq '.pypi | length' "${LOCK_FILE}")" -gt 0 ]]; then \
+      PY_VER="$(jq -r '.pypi_python_version // ""' "${LOCK_FILE}")"; \
+      if [[ -n "${PY_VER}" ]]; then \
+        if [[ ! "${PY_VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then \
+          echo "invalid pypi_python_version: ${PY_VER}" >&2; exit 1; \
+        fi; \
+        mkdir -p /opt/toolchains/agents/python; \
+        UV_CACHE_DIR=/tmp/uv-cache \
+          UV_PYTHON_INSTALL_DIR=/opt/toolchains/agents/python \
+          uv venv --python "${PY_VER}" /opt/toolchains/agents/venv; \
+      elif command -v python3 >/dev/null 2>&1; then \
+        UV_CACHE_DIR=/tmp/uv-cache uv venv --python python3 /opt/toolchains/agents/venv; \
+      else \
+        echo "pypi entries require pypi_python_version or system python3" >&2; exit 1; \
+      fi; \
+      ls -1 /opt/toolchains/agents/venv/bin | sort > /tmp/venv-bin-before.txt; \
+      mkdir -p /tmp/wheels; \
+      while IFS= read -r item; do \
+        name="$(printf '%s' "${item}" | jq -er '.name')"; \
+        version="$(printf '%s' "${item}" | jq -er '.version')"; \
+        url="$(printf '%s' "${item}" | jq -er '.wheel_url')"; \
+        sha="$(printf '%s' "${item}" | jq -er '.sha256')"; \
+        if [[ ! "${name}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then \
+          echo "invalid pypi name: ${name}" >&2; exit 1; \
+        fi; \
+        if [[ ! "${version}" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then \
+          echo "invalid pypi version: ${version}" >&2; exit 1; \
+        fi; \
+        if [[ ! "${url}" =~ ^https://[^[:space:][:cntrl:]?#]+$ ]]; then \
+          echo "invalid pypi wheel_url (must be clean https without query/fragment): ${url}" >&2; exit 1; \
+        fi; \
+        wheel_name="${url##*/}"; \
+        if [[ ! "${wheel_name}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.whl$ ]]; then \
+          echo "invalid wheel filename: ${wheel_name}" >&2; exit 1; \
+        fi; \
+        wheel_file="/tmp/wheels/${wheel_name}"; \
+        curl -fsSL --proto '=https' --tlsv1.2 --retry 5 --retry-delay 2 --retry-all-errors \
+          -o "${wheel_file}" -- "${url}"; \
+        verify_sha256 "${wheel_file}" "${sha}" "pypi wheel (${name}==${version})"; \
+        printf '%s == %s --hash=sha256:%s\n' "${name}" "${version}" "${sha}" > /tmp/wheels/req.txt; \
+        UV_CACHE_DIR=/tmp/uv-cache \
+          uv pip install \
+            --python /opt/toolchains/agents/venv/bin/python \
+            --require-hashes \
+            --no-deps \
+            --no-index \
+            --find-links /tmp/wheels \
+            -r /tmp/wheels/req.txt; \
+        rm -f "${wheel_file}" /tmp/wheels/req.txt; \
+      done < <(jq -c '.pypi[]' "${LOCK_FILE}"); \
+      ls -1 /opt/toolchains/agents/venv/bin | sort > /tmp/venv-bin-after.txt; \
+      while IFS= read -r script_name; do \
+        [[ -n "${script_name}" ]] || continue; \
+        if [[ "${script_name}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then \
+          ln -sfn "/opt/toolchains/agents/venv/bin/${script_name}" "/opt/toolchains/agents/bin/${script_name}"; \
+        fi; \
+      done < <(comm -13 /tmp/venv-bin-before.txt /tmp/venv-bin-after.txt); \
+      rm -rf /tmp/wheels /tmp/uv-cache /tmp/venv-bin-before.txt /tmp/venv-bin-after.txt; \
+    fi; \
+    while IFS= read -r item; do \
+      name="$(printf '%s' "${item}" | jq -er '.name')"; \
+      archive="$(printf '%s' "${item}" | jq -r '.archive // "raw"')"; \
+      bin_path="$(printf '%s' "${item}" | jq -r '.bin_path // ""')"; \
+      if [[ ! "${name}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || [[ "${name}" == "." || "${name}" == ".." ]]; then \
+        echo "invalid binary agent name: ${name}" >&2; exit 1; \
+      fi; \
+      case "${TARGETARCH}" in \
+        amd64) \
+          url="$(printf '%s' "${item}" | jq -er '.amd64_url')"; \
+          sha="$(printf '%s' "${item}" | jq -er '.amd64_sha256')"; \
+          ;; \
+        arm64) \
+          url="$(printf '%s' "${item}" | jq -er '.arm64_url')"; \
+          sha="$(printf '%s' "${item}" | jq -er '.arm64_sha256')"; \
+          ;; \
+        *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+      esac; \
+      validate_https_url "${url}" "binary(${name})"; \
+      curl -fsSL --proto '=https' --tlsv1.2 --retry 5 --retry-delay 2 --retry-all-errors \
+        -o /tmp/agent-bin -- "${url}"; \
+      verify_sha256 /tmp/agent-bin "${sha}" "binary (${name}/${TARGETARCH})"; \
+      case "${archive}" in \
+        raw) \
+          install -m 0755 /tmp/agent-bin "/opt/toolchains/agents/bin/${name}"; \
+          ;; \
+        tar.gz) \
+          if [[ -z "${bin_path}" ]]; then \
+            bin_path="${name}"; \
+          fi; \
+          validate_rel_path "${bin_path}" "binary.bin_path(${name})"; \
+          if tar -tvzf /tmp/agent-bin | awk '{if (substr($1,1,1) == "l" || substr($1,1,1) == "h") exit 1}'; then \
+            : ; \
+          else \
+            echo "symlink or hardlink entry rejected in ${name} tar.gz" >&2; exit 1; \
+          fi; \
+          if tar -tzf /tmp/agent-bin | grep -Eq '(^/|(^|/)\.\.(/|$))'; then \
+            echo "unsafe path traversal entry rejected in ${name} tar.gz" >&2; exit 1; \
+          fi; \
+          mkdir -p /tmp/agent-extract; \
+          tar --no-same-owner --no-same-permissions -C /tmp/agent-extract -xzf /tmp/agent-bin; \
+          target="/tmp/agent-extract/${bin_path}"; \
+          if [[ ! -f "${target}" || -L "${target}" ]]; then \
+            echo "expected regular file ${bin_path} inside ${name} archive" >&2; exit 1; \
+          fi; \
+          install -m 0755 "${target}" "/opt/toolchains/agents/bin/${name}"; \
+          rm -rf /tmp/agent-extract; \
+          ;; \
+        *) echo "unsupported archive type: ${archive}" >&2; exit 1 ;; \
+      esac; \
+      rm -f /tmp/agent-bin; \
+    done < <(jq -c '.binaries[]' "${LOCK_FILE}"); \
+    rm -rf /tmp/agents-src; \
+    chmod -R a+rX /opt/toolchains/agents
+
+ENV PATH=/opt/toolchains/agents/bin:/opt/toolchains/agents/npm/bin:${PATH}

@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "base": {
+    "debian_image": "debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979",
+    "apt_packages_lock": "sha256:9cda5c1bccd2c6d5e562da97fe4d7c3b25488e5c28bed0ab712aa36f4d0c6549",
+    "last_updated": "2026-12-29"
+  },
+  "toolchains": {
+    "go": {
+      "version": "1.27.5",
+      "gopls_version": "v0.25.0",
+      "gopls_zip_sha256": "07e7a834cfa319a379f66e178a82937980c58f740154ab760e8dde905f2bd809",
+      "amd64_sha256": "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91",
+      "arm64_sha256": "6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb"
+    },
+    "rust": {
+      "version": "1.101.0",
+      "amd64_sha256": "1ca5a637c974ee38f38baf6d2bc697d87dc9c221579982d00b44a179f67a8858",
+      "arm64_sha256": "e220bb96590b2916669dc431dda267366907fdedfc5a9e6877cf47cb70e93d17"
+    },
+    "node": {
+      "version": "26.15.1",
+      "amd64_sha256": "382e7f8a496c242fcfa2063d23d7904cb5b0629a6cb059e26548f047511e41ae",
+      "arm64_sha256": "47740c479c839dec174bfffccda8207540211c4d33031759fa168472f2fa6420"
+    },
+    "uv": {
+      "version": "0.14.0",
+      "amd64_sha256": "5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9",
+      "arm64_sha256": "8c02faed8eca1fba99194a9ee56c4795ff78d894bb28559cc2898257d7a88fef"
+    }
+  },
+  "cli": {
+    "gh": {
+      "version": "2.108.0",
+      "amd64_sha256": "09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e",
+      "arm64_sha256": "46bb1b078dc84ce817b6a14dc1eeb3e1d7c7e6c16f61a84b73ed8a2f4466df02"
+    }
+  },
+  "agents": {}
+}

@@ -1,0 +1,138 @@
+# syntax=docker/dockerfile:1.7
+
+ARG DEBIAN_IMAGE=debian:trixie-slim@sha256:0000000000000000000000000000000000000000000000000000000000000000
+FROM ${DEBIAN_IMAGE}
+
+ARG SNAPSHOT_URL=""
+
+LABEL org.opencontainers.image.source="https://github.com/gosuda/cohotfs-baseimages" \
+      org.opencontainers.image.title="cohotfs-baseimages/base" \
+      org.opencontainers.image.description="Tier 1 Debian trixie-slim base image for cohotfs workspaces" \
+      org.opencontainers.image.licenses="MIT"
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8
+
+RUN set -eux; \
+    if [ -n "${SNAPSHOT_URL}" ] && \
+       ! printf '%s' "${SNAPSHOT_URL}" | grep -Eq '^https://snapshot\.debian\.org/archive/debian/[0-9]{8}T[0-9]{6}Z/?$'; then \
+      echo "invalid SNAPSHOT_URL: ${SNAPSHOT_URL}" >&2; \
+      exit 1; \
+    fi; \
+    apt_install() { \
+      extra_opts="$1"; \
+      attempt=1; \
+      backoff=5; \
+      while [ "${attempt}" -le 3 ]; do \
+        if apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 ${extra_opts} update && \
+           apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 ${extra_opts} install -y --no-install-recommends \
+             bash \
+             zsh \
+             sudo \
+             tmux \
+             ripgrep \
+             fd-find \
+             jq \
+             fzf \
+             curl \
+             ca-certificates \
+             git \
+             git-lfs \
+             openssh-client \
+             tar \
+             zstd \
+             unzip \
+             procps \
+             iproute2 \
+             dnsutils \
+             lsof; then \
+          return 0; \
+        fi; \
+        if [ "${attempt}" -eq 3 ]; then \
+          return 1; \
+        fi; \
+        sleep "${backoff}"; \
+        backoff=$((backoff * 3)); \
+        attempt=$((attempt + 1)); \
+      done; \
+    }; \
+    if ! apt_install ""; then \
+      if [ -n "${SNAPSHOT_URL}" ]; then \
+        printf 'deb %s trixie main\n' "${SNAPSHOT_URL}" > /tmp/snapshot.list; \
+        apt_install "-o Dir::Etc::sourcelist=/tmp/snapshot.list -o Dir::Etc::sourceparts=- -o Acquire::Check-Valid-Until=false"; \
+        rm -f /tmp/snapshot.list; \
+      else \
+        exit 1; \
+      fi; \
+    fi; \
+    rm -rf /var/lib/apt/lists/* /tmp/snapshot.list; \
+    if [ ! -e /usr/local/bin/fd ] && [ -x /usr/bin/fdfind ]; then \
+      ln -s /usr/bin/fdfind /usr/local/bin/fd; \
+    fi
+
+RUN set -eux; \
+    if ! getent group 1000 >/dev/null 2>&1; then \
+      groupadd --gid 1000 dev; \
+    fi; \
+    if ! getent passwd 1000 >/dev/null 2>&1; then \
+      useradd --uid 1000 --gid 1000 --create-home --home-dir /home/dev --shell /bin/bash dev; \
+    fi; \
+    mkdir -p /home/dev /workspace /opt/toolchains; \
+    chown 1000:1000 /home/dev /workspace; \
+    chmod 0755 /home/dev /workspace /opt/toolchains; \
+    printf '%s\n' \
+      'Defaults env_keep += "SSL_CERT_FILE NODE_EXTRA_CA_CERTS REQUESTS_CA_BUNDLE CURL_CA_BUNDLE GIT_SSL_CAINFO CARGO_HTTP_CAINFO DENO_CERT UV_NATIVE_TLS APT_CONFIG"' \
+      'dev ALL=(root) NOPASSWD: ALL' \
+      > /etc/sudoers.d/dev; \
+    chown root:root /etc/sudoers.d/dev; \
+    chmod 0440 /etc/sudoers.d/dev; \
+    visudo -cf /etc/sudoers.d/dev; \
+    visudo -c; \
+    mkdir -p /etc/profile.d; \
+    printf '%s\n' \
+      '# Restore cohotfs toolchain PATH entries after /etc/profile resets PATH.' \
+      '# Sourced by POSIX sh and bash login shells (/bin/sh -l, /bin/bash -l, tmux).' \
+      '' \
+      'if [ "$(id -u)" -ne 0 ]; then' \
+      '  if [ -d /home/dev/.local/bin ] || [ -d /opt/toolchains/uv/bin ]; then' \
+      '    case ":${PATH:-}:" in' \
+      '      *":/home/dev/.local/bin:"*) ;;' \
+      '      *) PATH="/home/dev/.local/bin${PATH:+:${PATH}}" ;;' \
+      '    esac' \
+      '  fi' \
+      '  if [ -d /home/dev/.cache/cargo/bin ] || [ -d /opt/toolchains/rust/bin ]; then' \
+      '    case ":${PATH:-}:" in' \
+      '      *":/home/dev/.cache/cargo/bin:"*) ;;' \
+      '      *) PATH="/home/dev/.cache/cargo/bin${PATH:+:${PATH}}" ;;' \
+      '    esac' \
+      '  fi' \
+      '  if [ -d /home/dev/.cache/go/path/bin ] || [ -d /opt/toolchains/go/bin ]; then' \
+      '    case ":${PATH:-}:" in' \
+      '      *":/home/dev/.cache/go/path/bin:"*) ;;' \
+      '      *) PATH="/home/dev/.cache/go/path/bin${PATH:+:${PATH}}" ;;' \
+      '    esac' \
+      '  fi' \
+      'fi' \
+      '' \
+      'for _cohotfs_dir in /opt/toolchains/uv/bin /opt/toolchains/node/bin /opt/toolchains/rust/bin /opt/toolchains/go/bin /opt/toolchains/cli/bin /opt/toolchains/agents/npm/bin /opt/toolchains/agents/bin; do' \
+      '  if [ -d "${_cohotfs_dir}" ]; then' \
+      '    case ":${PATH:-}:" in' \
+      '      *":${_cohotfs_dir}:"*) ;;' \
+      '      *) PATH="${_cohotfs_dir}${PATH:+:${PATH}}" ;;' \
+      '    esac' \
+      '  fi' \
+      'done' \
+      'unset _cohotfs_dir' \
+      '' \
+      'export PATH' \
+      > /etc/profile.d/10-cohotfs-toolchains.sh; \
+    chown root:root /etc/profile.d/10-cohotfs-toolchains.sh; \
+    chmod 0644 /etc/profile.d/10-cohotfs-toolchains.sh; \
+    sh -n /etc/profile.d/10-cohotfs-toolchains.sh; \
+    bash -n /etc/profile.d/10-cohotfs-toolchains.sh; \
+    ! dpkg -s openssh-server >/dev/null 2>&1; \
+    rm -f /etc/ssh/ssh_host_* /home/dev/.gitconfig /root/.gitconfig
+
+WORKDIR /workspace
+CMD ["/bin/bash"]

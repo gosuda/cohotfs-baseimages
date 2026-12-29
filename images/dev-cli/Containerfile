@@ -1,0 +1,44 @@
+# syntax=docker/dockerfile:1.7
+
+ARG BASE_IMAGE=ghcr.io/gosuda/cohotfs-baseimages/dev-full:stable
+FROM ${BASE_IMAGE}
+
+ARG TARGETARCH
+ARG GH_VERSION=2.68.1
+ARG GH_AMD64_SHA256=0000000000000000000000000000000000000000000000000000000000000000
+ARG GH_ARM64_SHA256=0000000000000000000000000000000000000000000000000000000000000000
+
+LABEL org.opencontainers.image.source="https://github.com/gosuda/cohotfs-baseimages" \
+      org.opencontainers.image.title="cohotfs-baseimages/dev-cli" \
+      org.opencontainers.image.description="Tier 3 CLI layer adding GitHub CLI on top of dev-full" \
+      org.opencontainers.image.licenses="MIT"
+
+RUN set -eux; \
+    ZERO="0000000000000000000000000000000000000000000000000000000000000000"; \
+    if ! printf '%s' "${GH_VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then \
+      echo "invalid GH_VERSION: ${GH_VERSION}" >&2; exit 1; \
+    fi; \
+    case "${TARGETARCH}" in \
+      amd64) GH_ARCH="amd64"; EXPECTED_SHA256="${GH_AMD64_SHA256}" ;; \
+      arm64) GH_ARCH="arm64"; EXPECTED_SHA256="${GH_ARM64_SHA256}" ;; \
+      *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    if ! printf '%s' "${EXPECTED_SHA256}" | grep -Eq '^[0-9a-f]{64}$' || [ "${EXPECTED_SHA256}" = "${ZERO}" ]; then \
+      echo "GH_${GH_ARCH}_SHA256 must be populated from versions.lock.json before building" >&2; \
+      exit 1; \
+    fi; \
+    curl -fsSL --proto '=https' --tlsv1.2 --retry 5 --retry-delay 2 --retry-all-errors \
+      -o /tmp/gh.tar.gz -- "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${GH_ARCH}.tar.gz"; \
+    ACTUAL_SHA256="$(sha256sum /tmp/gh.tar.gz | awk '{print $1}')"; \
+    if [ "${ACTUAL_SHA256}" != "${EXPECTED_SHA256}" ]; then \
+      echo "sha256 mismatch for gh-${GH_VERSION}-${GH_ARCH}: expected ${EXPECTED_SHA256}, got ${ACTUAL_SHA256}" >&2; \
+      exit 1; \
+    fi; \
+    mkdir -p /tmp/gh-dist /opt/toolchains/cli/bin; \
+    tar --no-same-owner --no-same-permissions -C /tmp/gh-dist -xzf /tmp/gh.tar.gz; \
+    install -m 0755 "/tmp/gh-dist/gh_${GH_VERSION}_linux_${GH_ARCH}/bin/gh" /opt/toolchains/cli/bin/gh; \
+    rm -rf /tmp/gh.tar.gz /tmp/gh-dist; \
+    chmod -R a+rX /opt/toolchains/cli; \
+    /opt/toolchains/cli/bin/gh --version
+
+ENV PATH=/opt/toolchains/cli/bin:${PATH}

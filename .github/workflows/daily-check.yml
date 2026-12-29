@@ -1,0 +1,230 @@
+name: Daily Upstream and CVE Check
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      force_base:
+        description: "Force Tier 1 base rebuild and full downstream cascade"
+        type: boolean
+        default: false
+      force_all:
+        description: "Force rebuild of all image tiers"
+        type: boolean
+        default: false
+      snapshot_url:
+        description: "Optional snapshot.debian.org fallback URL"
+        type: string
+        default: ""
+
+concurrency:
+  group: daily-check
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      any_rebuild: ${{ steps.plan.outputs.any_rebuild }}
+      rebuild_base: ${{ steps.plan.outputs.rebuild_base }}
+      rebuild_go: ${{ steps.plan.outputs.rebuild_go }}
+      rebuild_rust: ${{ steps.plan.outputs.rebuild_rust }}
+      rebuild_web: ${{ steps.plan.outputs.rebuild_web }}
+      rebuild_full: ${{ steps.plan.outputs.rebuild_full }}
+      rebuild_cli: ${{ steps.plan.outputs.rebuild_cli }}
+      rebuild_agents: ${{ steps.plan.outputs.rebuild_agents }}
+      lock_changed: ${{ steps.candidate.outputs.lock_changed }}
+      lockfile_artifact: ${{ steps.candidate.outputs.lockfile_artifact }}
+      lockfile_sha256: ${{ steps.candidate.outputs.lockfile_sha256 }}
+      commit_sha: ${{ steps.candidate.outputs.commit_sha }}
+      snapshot_url: ${{ steps.validate.outputs.snapshot_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Validate workflow inputs
+        id: validate
+        env:
+          IN_SNAPSHOT: ${{ inputs.snapshot_url || '' }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${IN_SNAPSHOT}" ]]; then
+            if [[ ! "${IN_SNAPSHOT}" =~ ^https://snapshot\.debian\.org/archive/debian/[0-9]{8}T[0-9]{6}Z/?$ ]]; then
+              echo "invalid snapshot_url input" >&2
+              exit 1
+            fi
+          fi
+          printf 'snapshot_url=%s\n' "${IN_SNAPSHOT}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check existing stable base image
+        id: check_stable
+        env:
+          REPO_NAME: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          IMAGE_PREFIX="ghcr.io/$(printf '%s' "${REPO_NAME}" | tr '[:upper:]' '[:lower:]')"
+          BASE_REF="${IMAGE_PREFIX}/base:stable"
+          printf 'base_ref=%s\n' "${BASE_REF}" >> "$GITHUB_OUTPUT"
+          if docker manifest inspect "${BASE_REF}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Scan current stable base image with Trivy
+        if: steps.check_stable.outputs.exists == 'true'
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ steps.check_stable.outputs.base_ref }}
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          format: json
+          output: trivy-base.json
+          exit-code: "0"
+
+      - name: Compute conditional rebuild plan and candidate versions.lock.json
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE_BASE: ${{ inputs.force_base || false }}
+          FORCE_ALL: ${{ inputs.force_all || false }}
+        run: |
+          set -euo pipefail
+          args=(
+            --lock-file versions.lock.json
+            --base-containerfile images/base/Containerfile
+            --agents-lock images/dev-agents/agents.lock.json
+            --update
+            --github-output "$GITHUB_OUTPUT"
+          )
+          if [[ -f trivy-base.json ]]; then
+            args+=(--trivy-json trivy-base.json)
+          fi
+          if [[ "${FORCE_BASE}" == "true" ]]; then
+            args+=(--force-base)
+          fi
+          if [[ "${FORCE_ALL}" == "true" ]]; then
+            args+=(--force-all)
+          fi
+          python3 scripts/check-versions.py "${args[@]}" | tee build-plan.json
+          {
+            echo "### Daily Check Build Plan"
+            echo '```json'
+            cat build-plan.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Stage candidate versions.lock.json (committed only after smoke and promote pass)
+        id: candidate
+        run: |
+          set -euo pipefail
+          COMMIT_SHA="$(git rev-parse HEAD)"
+          printf 'commit_sha=%s\n' "${COMMIT_SHA}" >> "$GITHUB_OUTPUT"
+          if ! git diff --quiet versions.lock.json; then
+            LOCK_SHA="$(sha256sum versions.lock.json | awk '{print $1}')"
+            [[ "${LOCK_SHA}" =~ ^[0-9a-f]{64}$ ]]
+            echo "lock_changed=true" >> "$GITHUB_OUTPUT"
+            echo "lockfile_artifact=candidate-versions-lock" >> "$GITHUB_OUTPUT"
+            printf 'lockfile_sha256=%s\n' "${LOCK_SHA}" >> "$GITHUB_OUTPUT"
+          else
+            echo "lock_changed=false" >> "$GITHUB_OUTPUT"
+            echo "lockfile_artifact=" >> "$GITHUB_OUTPUT"
+            echo "lockfile_sha256=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload candidate versions.lock.json artifact
+        if: steps.candidate.outputs.lock_changed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate-versions-lock
+          path: versions.lock.json
+          retention-days: 1
+
+  build:
+    needs: check
+    if: needs.check.outputs.any_rebuild == 'true'
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: ${{ needs.check.outputs.commit_sha }}
+      lockfile_artifact: ${{ needs.check.outputs.lockfile_artifact }}
+      lockfile_sha256: ${{ needs.check.outputs.lockfile_sha256 }}
+      rebuild_base: ${{ needs.check.outputs.rebuild_base == 'true' }}
+      rebuild_go: ${{ needs.check.outputs.rebuild_go == 'true' }}
+      rebuild_rust: ${{ needs.check.outputs.rebuild_rust == 'true' }}
+      rebuild_web: ${{ needs.check.outputs.rebuild_web == 'true' }}
+      rebuild_full: ${{ needs.check.outputs.rebuild_full == 'true' }}
+      rebuild_cli: ${{ needs.check.outputs.rebuild_cli == 'true' }}
+      rebuild_agents: ${{ needs.check.outputs.rebuild_agents == 'true' }}
+      snapshot_url: ${{ needs.check.outputs.snapshot_url }}
+    secrets: inherit
+
+  commit-lockfile:
+    needs: [check, build]
+    if: needs.check.result == 'success' && needs.build.result == 'success' && needs.check.outputs.lock_changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout target branch
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+
+      - name: Download verified candidate versions.lock.json
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.check.outputs.lockfile_artifact }}
+          path: candidate-lock
+
+      - name: Verify digest and commit promoted versions.lock.json
+        env:
+          BASE_SHA: ${{ needs.check.outputs.commit_sha }}
+          EXPECTED_SHA: ${{ needs.check.outputs.lockfile_sha256 }}
+          TARGET_BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${BASE_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "invalid base commit sha" >&2
+            exit 1
+          fi
+          if [[ ! "${EXPECTED_SHA}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "invalid expected lockfile sha256" >&2
+            exit 1
+          fi
+          if ! git diff --quiet "${BASE_SHA}" HEAD -- versions.lock.json; then
+            echo "versions.lock.json changed concurrently on ${TARGET_BRANCH} since ${BASE_SHA}; refusing to overwrite" >&2
+            exit 1
+          fi
+          ACTUAL_SHA="$(sha256sum candidate-lock/versions.lock.json | awk '{print $1}')"
+          if [[ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]]; then
+            echo "candidate versions.lock.json digest mismatch: expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}" >&2
+            exit 1
+          fi
+          install -m 0644 candidate-lock/versions.lock.json versions.lock.json
+          if ! git diff --quiet versions.lock.json; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add versions.lock.json
+            git commit -m "chore: update versions.lock.json"
+            git push origin "HEAD:${TARGET_BRANCH}"
+          fi

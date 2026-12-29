@@ -1,0 +1,90 @@
+# syntax=docker/dockerfile:1.7
+
+ARG BASE_IMAGE=ghcr.io/gosuda/cohotfs-baseimages/base:stable
+ARG GO_IMAGE=ghcr.io/gosuda/cohotfs-baseimages/dev-go:stable
+ARG RUST_IMAGE=ghcr.io/gosuda/cohotfs-baseimages/dev-rust:stable
+ARG WEB_IMAGE=ghcr.io/gosuda/cohotfs-baseimages/dev-web:stable
+
+FROM ${GO_IMAGE} AS toolchain-go
+FROM ${RUST_IMAGE} AS toolchain-rust
+FROM ${WEB_IMAGE} AS toolchain-web
+
+FROM ${BASE_IMAGE}
+
+ARG SNAPSHOT_URL=""
+
+LABEL org.opencontainers.image.source="https://github.com/gosuda/cohotfs-baseimages" \
+      org.opencontainers.image.title="cohotfs-baseimages/dev-full" \
+      org.opencontainers.image.description="Tier 2 combined Go, Rust, Node.js, and uv image for cohotfs workspaces" \
+      org.opencontainers.image.licenses="MIT"
+
+RUN set -eux; \
+    if [ -n "${SNAPSHOT_URL}" ] && \
+       ! printf '%s' "${SNAPSHOT_URL}" | grep -Eq '^https://snapshot\.debian\.org/archive/debian/[0-9]{8}T[0-9]{6}Z/?$'; then \
+      echo "invalid SNAPSHOT_URL: ${SNAPSHOT_URL}" >&2; \
+      exit 1; \
+    fi; \
+    apt_install() { \
+      extra_opts="$1"; \
+      attempt=1; \
+      backoff=5; \
+      while [ "${attempt}" -le 3 ]; do \
+        if apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 ${extra_opts} update && \
+           apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 ${extra_opts} install -y --no-install-recommends \
+             build-essential \
+             pkg-config \
+             cmake \
+             ninja-build \
+             clang \
+             lld \
+             libssl-dev \
+             zlib1g-dev \
+             libffi-dev \
+             xz-utils; then \
+          return 0; \
+        fi; \
+        if [ "${attempt}" -eq 3 ]; then \
+          return 1; \
+        fi; \
+        sleep "${backoff}"; \
+        backoff=$((backoff * 3)); \
+        attempt=$((attempt + 1)); \
+      done; \
+    }; \
+    if ! apt_install ""; then \
+      if [ -n "${SNAPSHOT_URL}" ]; then \
+        printf 'deb %s trixie main\n' "${SNAPSHOT_URL}" > /tmp/snapshot.list; \
+        apt_install "-o Dir::Etc::sourcelist=/tmp/snapshot.list -o Dir::Etc::sourceparts=- -o Acquire::Check-Valid-Until=false"; \
+        rm -f /tmp/snapshot.list; \
+      else \
+        exit 1; \
+      fi; \
+    fi; \
+    rm -rf /var/lib/apt/lists/* /tmp/snapshot.list
+
+COPY --from=toolchain-go /opt/toolchains/go /opt/toolchains/go
+COPY --from=toolchain-rust /opt/toolchains/rust /opt/toolchains/rust
+COPY --from=toolchain-web /opt/toolchains/node /opt/toolchains/node
+COPY --from=toolchain-web /opt/toolchains/uv /opt/toolchains/uv
+
+ENV GOROOT=/opt/toolchains/go \
+    GOPATH=/home/dev/.cache/go/path \
+    GOMODCACHE=/home/dev/.cache/go/pkg/mod \
+    GOCACHE=/home/dev/.cache/go/build \
+    CARGO_HOME=/home/dev/.cache/cargo \
+    UV_CACHE_DIR=/home/dev/.cache/uv \
+    UV_PYTHON_INSTALL_DIR=/home/dev/.cache/uv/python \
+    NPM_CONFIG_CACHE=/home/dev/.cache/npm \
+    PATH=/opt/toolchains/go/bin:/opt/toolchains/rust/bin:/opt/toolchains/node/bin:/opt/toolchains/uv/bin:/home/dev/.cache/go/path/bin:/home/dev/.cache/cargo/bin:${PATH}
+
+RUN set -eux; \
+    go version; \
+    gopls version; \
+    rustc --version; \
+    cargo --version; \
+    rustfmt --version; \
+    cargo-clippy --version; \
+    rust-analyzer --version; \
+    node -v; \
+    npm -v; \
+    uv --version

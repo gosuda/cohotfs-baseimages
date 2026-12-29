@@ -1,0 +1,124 @@
+# syntax=docker/dockerfile:1.7
+
+ARG BASE_IMAGE=ghcr.io/gosuda/cohotfs-baseimages/base:stable
+FROM ${BASE_IMAGE}
+
+ARG TARGETARCH
+ARG SNAPSHOT_URL=""
+ARG NODE_VERSION=22.14.0
+ARG NODE_AMD64_SHA256=0000000000000000000000000000000000000000000000000000000000000000
+ARG NODE_ARM64_SHA256=0000000000000000000000000000000000000000000000000000000000000000
+ARG UV_VERSION=0.6.9
+ARG UV_AMD64_SHA256=0000000000000000000000000000000000000000000000000000000000000000
+ARG UV_ARM64_SHA256=0000000000000000000000000000000000000000000000000000000000000000
+
+LABEL org.opencontainers.image.source="https://github.com/gosuda/cohotfs-baseimages" \
+      org.opencontainers.image.title="cohotfs-baseimages/dev-web" \
+      org.opencontainers.image.description="Tier 2 Node.js and uv development image for cohotfs workspaces" \
+      org.opencontainers.image.licenses="MIT"
+
+RUN set -eux; \
+    if [ -n "${SNAPSHOT_URL}" ] && \
+       ! printf '%s' "${SNAPSHOT_URL}" | grep -Eq '^https://snapshot\.debian\.org/archive/debian/[0-9]{8}T[0-9]{6}Z/?$'; then \
+      echo "invalid SNAPSHOT_URL: ${SNAPSHOT_URL}" >&2; \
+      exit 1; \
+    fi; \
+    apt_install() { \
+      extra_opts="$1"; \
+      attempt=1; \
+      backoff=5; \
+      while [ "${attempt}" -le 3 ]; do \
+        if apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 ${extra_opts} update && \
+           apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 ${extra_opts} install -y --no-install-recommends \
+             build-essential \
+             pkg-config \
+             cmake \
+             ninja-build \
+             clang \
+             lld \
+             libssl-dev \
+             zlib1g-dev \
+             libffi-dev \
+             xz-utils; then \
+          return 0; \
+        fi; \
+        if [ "${attempt}" -eq 3 ]; then \
+          return 1; \
+        fi; \
+        sleep "${backoff}"; \
+        backoff=$((backoff * 3)); \
+        attempt=$((attempt + 1)); \
+      done; \
+    }; \
+    if ! apt_install ""; then \
+      if [ -n "${SNAPSHOT_URL}" ]; then \
+        printf 'deb %s trixie main\n' "${SNAPSHOT_URL}" > /tmp/snapshot.list; \
+        apt_install "-o Dir::Etc::sourcelist=/tmp/snapshot.list -o Dir::Etc::sourceparts=- -o Acquire::Check-Valid-Until=false"; \
+        rm -f /tmp/snapshot.list; \
+      else \
+        exit 1; \
+      fi; \
+    fi; \
+    rm -rf /var/lib/apt/lists/* /tmp/snapshot.list
+
+RUN set -eux; \
+    ZERO="0000000000000000000000000000000000000000000000000000000000000000"; \
+    verify_sha256() { \
+      file="$1"; expected="$2"; label="$3"; \
+      if ! printf '%s' "${expected}" | grep -Eq '^[0-9a-f]{64}$' || [ "${expected}" = "${ZERO}" ]; then \
+        echo "invalid or placeholder sha256 for ${label}" >&2; \
+        exit 1; \
+      fi; \
+      actual="$(sha256sum "${file}" | awk '{print $1}')"; \
+      if [ "${actual}" != "${expected}" ]; then \
+        echo "sha256 mismatch for ${label}: expected ${expected}, got ${actual}" >&2; \
+        exit 1; \
+      fi; \
+    }; \
+    if ! printf '%s' "${NODE_VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then \
+      echo "invalid NODE_VERSION: ${NODE_VERSION}" >&2; exit 1; \
+    fi; \
+    if ! printf '%s' "${UV_VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then \
+      echo "invalid UV_VERSION: ${UV_VERSION}" >&2; exit 1; \
+    fi; \
+    case "${TARGETARCH}" in \
+      amd64) \
+        NODE_ARCH="x64"; NODE_SHA256="${NODE_AMD64_SHA256}"; \
+        UV_TRIPLE="x86_64-unknown-linux-gnu"; UV_SHA256="${UV_AMD64_SHA256}"; \
+        ;; \
+      arm64) \
+        NODE_ARCH="arm64"; NODE_SHA256="${NODE_ARM64_SHA256}"; \
+        UV_TRIPLE="aarch64-unknown-linux-gnu"; UV_SHA256="${UV_ARM64_SHA256}"; \
+        ;; \
+      *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    if ! printf '%s' "${NODE_SHA256}" | grep -Eq '^[0-9a-f]{64}$' || [ "${NODE_SHA256}" = "${ZERO}" ]; then \
+      echo "NODE_${TARGETARCH}_SHA256 must be populated from versions.lock.json before building" >&2; exit 1; \
+    fi; \
+    if ! printf '%s' "${UV_SHA256}" | grep -Eq '^[0-9a-f]{64}$' || [ "${UV_SHA256}" = "${ZERO}" ]; then \
+      echo "UV_${TARGETARCH}_SHA256 must be populated from versions.lock.json before building" >&2; exit 1; \
+    fi; \
+    curl -fsSL --proto '=https' --tlsv1.2 --retry 5 --retry-delay 2 --retry-all-errors \
+      -o /tmp/node.tar.xz -- "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz"; \
+    verify_sha256 /tmp/node.tar.xz "${NODE_SHA256}" "node-${NODE_VERSION}-${NODE_ARCH}"; \
+    rm -rf /opt/toolchains/node; \
+    mkdir -p /opt/toolchains/node; \
+    tar --no-same-owner -C /opt/toolchains/node --strip-components=1 -xJf /tmp/node.tar.xz; \
+    rm -f /tmp/node.tar.xz; \
+    curl -fsSL --proto '=https' --tlsv1.2 --retry 5 --retry-delay 2 --retry-all-errors \
+      -o /tmp/uv.tar.gz -- "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${UV_TRIPLE}.tar.gz"; \
+    verify_sha256 /tmp/uv.tar.gz "${UV_SHA256}" "uv-${UV_VERSION}-${UV_TRIPLE}"; \
+    rm -rf /opt/toolchains/uv; \
+    mkdir -p /opt/toolchains/uv/bin; \
+    tar --no-same-owner -C /opt/toolchains/uv/bin --strip-components=1 -xzf /tmp/uv.tar.gz; \
+    rm -f /tmp/uv.tar.gz; \
+    chmod -R a+rX /opt/toolchains/node /opt/toolchains/uv; \
+    /opt/toolchains/node/bin/node -v; \
+    /opt/toolchains/node/bin/npm -v; \
+    /opt/toolchains/uv/bin/uv --version; \
+    /opt/toolchains/uv/bin/uvx --version
+
+ENV UV_CACHE_DIR=/home/dev/.cache/uv \
+    UV_PYTHON_INSTALL_DIR=/home/dev/.cache/uv/python \
+    NPM_CONFIG_CACHE=/home/dev/.cache/npm \
+    PATH=/opt/toolchains/node/bin:/opt/toolchains/uv/bin:${PATH}

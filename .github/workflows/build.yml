@@ -1,0 +1,1524 @@
+name: Multi-Arch Build, Smoke, and Promote
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Git ref or SHA to build"
+        type: string
+        default: ""
+      lockfile_artifact:
+        description: "Optional workflow-run artifact containing candidate versions.lock.json"
+        type: string
+        default: ""
+      lockfile_sha256:
+        description: "Expected SHA-256 hex digest of lockfile_artifact versions.lock.json"
+        type: string
+        default: ""
+      rebuild_base:
+        type: boolean
+        default: false
+      rebuild_go:
+        type: boolean
+        default: false
+      rebuild_rust:
+        type: boolean
+        default: false
+      rebuild_web:
+        type: boolean
+        default: false
+      rebuild_full:
+        type: boolean
+        default: false
+      rebuild_cli:
+        type: boolean
+        default: false
+      rebuild_agents:
+        type: boolean
+        default: false
+      snapshot_url:
+        description: "Optional snapshot.debian.org fallback URL"
+        type: string
+        default: ""
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref or SHA to build (default current ref)"
+        type: string
+        default: ""
+      rebuild_base:
+        type: boolean
+        default: true
+      rebuild_go:
+        type: boolean
+        default: true
+      rebuild_rust:
+        type: boolean
+        default: true
+      rebuild_web:
+        type: boolean
+        default: true
+      rebuild_full:
+        type: boolean
+        default: true
+      rebuild_cli:
+        type: boolean
+        default: true
+      rebuild_agents:
+        type: boolean
+        default: true
+      snapshot_url:
+        description: "Optional snapshot.debian.org fallback URL"
+        type: string
+        default: ""
+  push:
+    branches:
+      - main
+    paths:
+      - "images/**"
+      - "versions.lock.json"
+      - "scripts/smoke-rungvx.sh"
+      - ".github/workflows/build.yml"
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  RUNGVX_VERSION: "v0.45.10002026122600"
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      checkout_ref: ${{ steps.meta.outputs.checkout_ref }}
+      image_prefix: ${{ steps.meta.outputs.image_prefix }}
+      cand_tag: ${{ steps.meta.outputs.cand_tag }}
+      stable_date_tag: ${{ steps.meta.outputs.stable_date_tag }}
+      snapshot_url: ${{ steps.meta.outputs.snapshot_url }}
+      any_rebuild: ${{ steps.meta.outputs.any_rebuild }}
+      rebuild_base: ${{ steps.meta.outputs.rebuild_base }}
+      rebuild_go: ${{ steps.meta.outputs.rebuild_go }}
+      rebuild_rust: ${{ steps.meta.outputs.rebuild_rust }}
+      rebuild_web: ${{ steps.meta.outputs.rebuild_web }}
+      rebuild_full: ${{ steps.meta.outputs.rebuild_full }}
+      rebuild_cli: ${{ steps.meta.outputs.rebuild_cli }}
+      rebuild_agents: ${{ steps.meta.outputs.rebuild_agents }}
+      parent_base_ref: ${{ steps.parents.outputs.parent_base_ref }}
+      parent_go_ref: ${{ steps.parents.outputs.parent_go_ref }}
+      parent_rust_ref: ${{ steps.parents.outputs.parent_rust_ref }}
+      parent_web_ref: ${{ steps.parents.outputs.parent_web_ref }}
+      parent_full_ref: ${{ steps.parents.outputs.parent_full_ref }}
+      parent_cli_ref: ${{ steps.parents.outputs.parent_cli_ref }}
+      debian_image: ${{ steps.lock.outputs.debian_image }}
+      go_version: ${{ steps.lock.outputs.go_version }}
+      go_amd64_sha256: ${{ steps.lock.outputs.go_amd64_sha256 }}
+      go_arm64_sha256: ${{ steps.lock.outputs.go_arm64_sha256 }}
+      gopls_version: ${{ steps.lock.outputs.gopls_version }}
+      gopls_zip_sha256: ${{ steps.lock.outputs.gopls_zip_sha256 }}
+      rust_version: ${{ steps.lock.outputs.rust_version }}
+      rust_amd64_sha256: ${{ steps.lock.outputs.rust_amd64_sha256 }}
+      rust_arm64_sha256: ${{ steps.lock.outputs.rust_arm64_sha256 }}
+      node_version: ${{ steps.lock.outputs.node_version }}
+      node_amd64_sha256: ${{ steps.lock.outputs.node_amd64_sha256 }}
+      node_arm64_sha256: ${{ steps.lock.outputs.node_arm64_sha256 }}
+      uv_version: ${{ steps.lock.outputs.uv_version }}
+      uv_amd64_sha256: ${{ steps.lock.outputs.uv_amd64_sha256 }}
+      uv_arm64_sha256: ${{ steps.lock.outputs.uv_arm64_sha256 }}
+      gh_version: ${{ steps.lock.outputs.gh_version }}
+      gh_amd64_sha256: ${{ steps.lock.outputs.gh_amd64_sha256 }}
+      gh_arm64_sha256: ${{ steps.lock.outputs.gh_arm64_sha256 }}
+      agents_lock_sha256: ${{ steps.lock.outputs.agents_lock_sha256 }}
+    steps:
+      - name: Validate workflow inputs before checkout
+        id: precheck
+        env:
+          IN_REF: ${{ inputs.ref || '' }}
+          IN_SNAPSHOT: ${{ inputs.snapshot_url || '' }}
+          IN_LOCK_ARTIFACT: ${{ inputs.lockfile_artifact || '' }}
+          IN_LOCK_SHA: ${{ inputs.lockfile_sha256 || '' }}
+        run: |
+          set -euo pipefail
+          reject_ctrl() {
+            local name="$1" val="$2"
+            if [[ "${val}" =~ [[:space:][:cntrl:]] ]]; then
+              echo "input ${name} contains illegal whitespace or control characters" >&2
+              exit 1
+            fi
+          }
+          reject_ctrl "ref" "${IN_REF}"
+          reject_ctrl "snapshot_url" "${IN_SNAPSHOT}"
+          reject_ctrl "lockfile_artifact" "${IN_LOCK_ARTIFACT}"
+          reject_ctrl "lockfile_sha256" "${IN_LOCK_SHA}"
+
+          if [[ -n "${IN_REF}" ]]; then
+            if [[ ! "${IN_REF}" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "${IN_REF}" == -* ]] || [[ "${IN_REF}" == *".."* ]]; then
+              echo "invalid ref input: ${IN_REF}" >&2
+              exit 1
+            fi
+          fi
+          if [[ -n "${IN_SNAPSHOT}" ]]; then
+            if [[ ! "${IN_SNAPSHOT}" =~ ^https://snapshot\.debian\.org/archive/debian/[0-9]{8}T[0-9]{6}Z/?$ ]]; then
+              echo "invalid snapshot_url input: ${IN_SNAPSHOT}" >&2
+              exit 1
+            fi
+          fi
+          if [[ -n "${IN_LOCK_ARTIFACT}" || -n "${IN_LOCK_SHA}" ]]; then
+            if [[ ! "${IN_LOCK_ARTIFACT}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+              echo "invalid lockfile_artifact input" >&2
+              exit 1
+            fi
+            if [[ ! "${IN_LOCK_SHA}" =~ ^[0-9a-f]{64}$ ]] || [[ "${IN_LOCK_SHA}" == "0000000000000000000000000000000000000000000000000000000000000000" ]]; then
+              echo "invalid lockfile_sha256 input" >&2
+              exit 1
+            fi
+          fi
+          printf 'ref=%s\n' "${IN_REF}" >> "$GITHUB_OUTPUT"
+          printf 'snapshot_url=%s\n' "${IN_SNAPSHOT}" >> "$GITHUB_OUTPUT"
+          printf 'lockfile_artifact=%s\n' "${IN_LOCK_ARTIFACT}" >> "$GITHUB_OUTPUT"
+          printf 'lockfile_sha256=%s\n' "${IN_LOCK_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ steps.precheck.outputs.ref || github.sha }}
+          fetch-depth: 0
+
+      - name: Download candidate versions.lock.json if supplied by daily-check
+        if: steps.precheck.outputs.lockfile_artifact != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ steps.precheck.outputs.lockfile_artifact }}
+          path: candidate-lock
+
+      - name: Resolve build matrix and tags
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_BEFORE: ${{ github.event.before || '' }}
+          REPO_NAME: ${{ github.repository }}
+          IN_BASE: ${{ inputs.rebuild_base || false }}
+          IN_GO: ${{ inputs.rebuild_go || false }}
+          IN_RUST: ${{ inputs.rebuild_rust || false }}
+          IN_WEB: ${{ inputs.rebuild_web || false }}
+          IN_FULL: ${{ inputs.rebuild_full || false }}
+          IN_CLI: ${{ inputs.rebuild_cli || false }}
+          IN_AGENTS: ${{ inputs.rebuild_agents || false }}
+          VALIDATED_SNAPSHOT: ${{ steps.precheck.outputs.snapshot_url }}
+        run: |
+          set -euo pipefail
+          IMAGE_PREFIX="ghcr.io/$(printf '%s' "${REPO_NAME}" | tr '[:upper:]' '[:lower:]')"
+          DATE_TAG="$(date -u +%Y%m%d)"
+          CHECKOUT_REF="$(git rev-parse HEAD)"
+          ZERO_COMMIT="0000000000000000000000000000000000000000"
+
+          r_base="false"
+          r_go="false"
+          r_rust="false"
+          r_web="false"
+          r_full="false"
+          r_cli="false"
+          r_agents="false"
+
+          if [[ "${EVENT_NAME}" == "push" ]]; then
+            if [[ "${EVENT_BEFORE}" =~ ^[0-9a-f]{40}$ ]] && \
+               [[ "${EVENT_BEFORE}" != "${ZERO_COMMIT}" ]] && \
+               git cat-file -e "${EVENT_BEFORE}^{commit}" 2>/dev/null; then
+              changed="$(git diff --name-only "${EVENT_BEFORE}..HEAD")"
+            else
+              echo "push before SHA unavailable or initial commit; scheduling full rebuild"
+              changed="images/base/Containerfile"
+            fi
+            while IFS= read -r path; do
+              [[ -n "${path}" ]] || continue
+              case "${path}" in
+                images/base/*|versions.lock.json|scripts/smoke-rungvx.sh|.github/workflows/build.yml)
+                  r_base="true"
+                  ;;
+                images/dev-go/*)
+                  r_go="true"
+                  ;;
+                images/dev-rust/*)
+                  r_rust="true"
+                  ;;
+                images/dev-web/*)
+                  r_web="true"
+                  ;;
+                images/dev-full/*)
+                  r_full="true"
+                  ;;
+                images/dev-cli/*)
+                  r_cli="true"
+                  ;;
+                images/dev-agents/*)
+                  r_agents="true"
+                  ;;
+              esac
+            done <<< "${changed}"
+          else
+            r_base="${IN_BASE}"
+            r_go="${IN_GO}"
+            r_rust="${IN_RUST}"
+            r_web="${IN_WEB}"
+            r_full="${IN_FULL}"
+            r_cli="${IN_CLI}"
+            r_agents="${IN_AGENTS}"
+          fi
+
+          # Enforce downward tier cascade invariants.
+          if [[ "${r_base}" == "true" ]]; then
+            r_go="true"
+            r_rust="true"
+            r_web="true"
+            r_full="true"
+            r_cli="true"
+            r_agents="true"
+          fi
+          if [[ "${r_go}" == "true" || "${r_rust}" == "true" || "${r_web}" == "true" ]]; then
+            r_full="true"
+          fi
+          if [[ "${r_full}" == "true" ]]; then
+            r_cli="true"
+          fi
+          if [[ "${r_cli}" == "true" ]]; then
+            r_agents="true"
+          fi
+
+          any="false"
+          if [[ "${r_base}" == "true" || "${r_go}" == "true" || "${r_rust}" == "true" || "${r_web}" == "true" || "${r_full}" == "true" || "${r_cli}" == "true" || "${r_agents}" == "true" ]]; then
+            any="true"
+          fi
+
+          {
+            printf 'checkout_ref=%s\n' "${CHECKOUT_REF}"
+            printf 'image_prefix=%s\n' "${IMAGE_PREFIX}"
+            printf 'cand_tag=cand-%s\n' "${DATE_TAG}"
+            printf 'stable_date_tag=stable-%s\n' "${DATE_TAG}"
+            printf 'snapshot_url=%s\n' "${VALIDATED_SNAPSHOT}"
+            printf 'any_rebuild=%s\n' "${any}"
+            printf 'rebuild_base=%s\n' "${r_base}"
+            printf 'rebuild_go=%s\n' "${r_go}"
+            printf 'rebuild_rust=%s\n' "${r_rust}"
+            printf 'rebuild_web=%s\n' "${r_web}"
+            printf 'rebuild_full=%s\n' "${r_full}"
+            printf 'rebuild_cli=%s\n' "${r_cli}"
+            printf 'rebuild_agents=%s\n' "${r_agents}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Load and strictly validate versions.lock.json
+        id: lock
+        env:
+          LOCK_ARTIFACT: ${{ steps.precheck.outputs.lockfile_artifact }}
+          LOCK_SHA: ${{ steps.precheck.outputs.lockfile_sha256 }}
+          REBUILD_BASE: ${{ steps.meta.outputs.rebuild_base }}
+          REBUILD_GO: ${{ steps.meta.outputs.rebuild_go }}
+          REBUILD_RUST: ${{ steps.meta.outputs.rebuild_rust }}
+          REBUILD_WEB: ${{ steps.meta.outputs.rebuild_web }}
+          REBUILD_CLI: ${{ steps.meta.outputs.rebuild_cli }}
+        run: |
+          set -euo pipefail
+          LOCK_PATH="versions.lock.json"
+          if [[ -n "${LOCK_ARTIFACT}" ]]; then
+            LOCK_PATH="candidate-lock/versions.lock.json"
+            ACTUAL_LOCK_SHA="$(sha256sum "${LOCK_PATH}" | awk '{print $1}')"
+            if [[ "${ACTUAL_LOCK_SHA}" != "${LOCK_SHA}" ]]; then
+              echo "candidate versions.lock.json sha256 mismatch: expected ${LOCK_SHA}, got ${ACTUAL_LOCK_SHA}" >&2
+              exit 1
+            fi
+          fi
+
+          ZERO="0000000000000000000000000000000000000000000000000000000000000000"
+          assert_regex() {
+            local name="$1" val="$2" re="$3"
+            if [[ "${val}" =~ [[:space:][:cntrl:]] ]] || [[ ! "${val}" =~ ${re} ]]; then
+              echo "versions.lock.json field ${name} failed validation: ${val}" >&2
+              exit 1
+            fi
+          }
+          assert_sha256() {
+            local name="$1" val="$2" require_non_zero="$3"
+            assert_regex "${name}" "${val}" '^[0-9a-f]{64}$'
+            if [[ "${require_non_zero}" == "true" && "${val}" == "${ZERO}" ]]; then
+              echo "versions.lock.json field ${name} is still an unpopulated placeholder; run scripts/check-versions.py --update first" >&2
+              exit 1
+            fi
+          }
+
+          jq -e '.schema == 1' "${LOCK_PATH}" >/dev/null
+          DEBIAN_IMAGE="$(jq -er '.base.debian_image' "${LOCK_PATH}")"
+          GO_VERSION="$(jq -er '.toolchains.go.version' "${LOCK_PATH}")"
+          GO_AMD64_SHA256="$(jq -er '.toolchains.go.amd64_sha256' "${LOCK_PATH}")"
+          GO_ARM64_SHA256="$(jq -er '.toolchains.go.arm64_sha256' "${LOCK_PATH}")"
+          GOPLS_VERSION="$(jq -er '.toolchains.go.gopls_version' "${LOCK_PATH}")"
+          GOPLS_ZIP_SHA256="$(jq -er '.toolchains.go.gopls_zip_sha256' "${LOCK_PATH}")"
+          RUST_VERSION="$(jq -er '.toolchains.rust.version' "${LOCK_PATH}")"
+          RUST_AMD64_SHA256="$(jq -er '.toolchains.rust.amd64_sha256' "${LOCK_PATH}")"
+          RUST_ARM64_SHA256="$(jq -er '.toolchains.rust.arm64_sha256' "${LOCK_PATH}")"
+          NODE_VERSION="$(jq -er '.toolchains.node.version' "${LOCK_PATH}")"
+          NODE_AMD64_SHA256="$(jq -er '.toolchains.node.amd64_sha256' "${LOCK_PATH}")"
+          NODE_ARM64_SHA256="$(jq -er '.toolchains.node.arm64_sha256' "${LOCK_PATH}")"
+          UV_VERSION="$(jq -er '.toolchains.uv.version' "${LOCK_PATH}")"
+          UV_AMD64_SHA256="$(jq -er '.toolchains.uv.amd64_sha256' "${LOCK_PATH}")"
+          UV_ARM64_SHA256="$(jq -er '.toolchains.uv.arm64_sha256' "${LOCK_PATH}")"
+          GH_VERSION="$(jq -er '.cli.gh.version' "${LOCK_PATH}")"
+          GH_AMD64_SHA256="$(jq -er '.cli.gh.amd64_sha256' "${LOCK_PATH}")"
+          GH_ARM64_SHA256="$(jq -er '.cli.gh.arm64_sha256' "${LOCK_PATH}")"
+          AGENTS_LOCK_SHA256="$(sha256sum images/dev-agents/agents.lock.json | awk '{print $1}')"
+
+          assert_regex "base.debian_image" "${DEBIAN_IMAGE}" '^debian:trixie-slim@sha256:[0-9a-f]{64}$'
+          if [[ "${REBUILD_BASE}" == "true" && "${DEBIAN_IMAGE}" == *"@sha256:${ZERO}" ]]; then
+            echo "versions.lock.json field base.debian_image is still an unpopulated placeholder" >&2
+            exit 1
+          fi
+
+          assert_regex "toolchains.go.version" "${GO_VERSION}" '^[0-9]+\.[0-9]+(\.[0-9]+)?$'
+          assert_regex "toolchains.go.gopls_version" "${GOPLS_VERSION}" '^v[0-9]+\.[0-9]+\.[0-9]+$'
+          assert_sha256 "toolchains.go.gopls_zip_sha256" "${GOPLS_ZIP_SHA256}" "${REBUILD_GO}"
+          assert_sha256 "toolchains.go.amd64_sha256" "${GO_AMD64_SHA256}" "${REBUILD_GO}"
+          assert_sha256 "toolchains.go.arm64_sha256" "${GO_ARM64_SHA256}" "${REBUILD_GO}"
+
+          assert_regex "toolchains.rust.version" "${RUST_VERSION}" '^[0-9]+\.[0-9]+\.[0-9]+$'
+          assert_sha256 "toolchains.rust.amd64_sha256" "${RUST_AMD64_SHA256}" "${REBUILD_RUST}"
+          assert_sha256 "toolchains.rust.arm64_sha256" "${RUST_ARM64_SHA256}" "${REBUILD_RUST}"
+
+          assert_regex "toolchains.node.version" "${NODE_VERSION}" '^[0-9]+\.[0-9]+\.[0-9]+$'
+          assert_sha256 "toolchains.node.amd64_sha256" "${NODE_AMD64_SHA256}" "${REBUILD_WEB}"
+          assert_sha256 "toolchains.node.arm64_sha256" "${NODE_ARM64_SHA256}" "${REBUILD_WEB}"
+
+          assert_regex "toolchains.uv.version" "${UV_VERSION}" '^[0-9]+\.[0-9]+\.[0-9]+$'
+          assert_sha256 "toolchains.uv.amd64_sha256" "${UV_AMD64_SHA256}" "${REBUILD_WEB}"
+          assert_sha256 "toolchains.uv.arm64_sha256" "${UV_ARM64_SHA256}" "${REBUILD_WEB}"
+
+          assert_regex "cli.gh.version" "${GH_VERSION}" '^[0-9]+\.[0-9]+\.[0-9]+$'
+          assert_sha256 "cli.gh.amd64_sha256" "${GH_AMD64_SHA256}" "${REBUILD_CLI}"
+          assert_sha256 "cli.gh.arm64_sha256" "${GH_ARM64_SHA256}" "${REBUILD_CLI}"
+
+          assert_sha256 "agents_lock_sha256" "${AGENTS_LOCK_SHA256}" "true"
+
+          {
+            printf 'debian_image=%s\n' "${DEBIAN_IMAGE}"
+            printf 'go_version=%s\n' "${GO_VERSION}"
+            printf 'go_amd64_sha256=%s\n' "${GO_AMD64_SHA256}"
+            printf 'go_arm64_sha256=%s\n' "${GO_ARM64_SHA256}"
+            printf 'gopls_version=%s\n' "${GOPLS_VERSION}"
+            printf 'gopls_zip_sha256=%s\n' "${GOPLS_ZIP_SHA256}"
+            printf 'rust_version=%s\n' "${RUST_VERSION}"
+            printf 'rust_amd64_sha256=%s\n' "${RUST_AMD64_SHA256}"
+            printf 'rust_arm64_sha256=%s\n' "${RUST_ARM64_SHA256}"
+            printf 'node_version=%s\n' "${NODE_VERSION}"
+            printf 'node_amd64_sha256=%s\n' "${NODE_AMD64_SHA256}"
+            printf 'node_arm64_sha256=%s\n' "${NODE_ARM64_SHA256}"
+            printf 'uv_version=%s\n' "${UV_VERSION}"
+            printf 'uv_amd64_sha256=%s\n' "${UV_AMD64_SHA256}"
+            printf 'uv_arm64_sha256=%s\n' "${UV_ARM64_SHA256}"
+            printf 'gh_version=%s\n' "${GH_VERSION}"
+            printf 'gh_amd64_sha256=%s\n' "${GH_AMD64_SHA256}"
+            printf 'gh_arm64_sha256=%s\n' "${GH_ARM64_SHA256}"
+            printf 'agents_lock_sha256=%s\n' "${AGENTS_LOCK_SHA256}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Buildx for parent digest resolution
+        if: steps.meta.outputs.any_rebuild == 'true' && steps.meta.outputs.rebuild_base != 'true'
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GHCR for parent digest resolution
+        if: steps.meta.outputs.any_rebuild == 'true' && steps.meta.outputs.rebuild_base != 'true'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pin immutable :stable parent digests for partial-tier builds
+        id: parents
+        env:
+          IMAGE_PREFIX: ${{ steps.meta.outputs.image_prefix }}
+          ANY_REBUILD: ${{ steps.meta.outputs.any_rebuild }}
+          REBUILD_BASE: ${{ steps.meta.outputs.rebuild_base }}
+          REBUILD_GO: ${{ steps.meta.outputs.rebuild_go }}
+          REBUILD_RUST: ${{ steps.meta.outputs.rebuild_rust }}
+          REBUILD_WEB: ${{ steps.meta.outputs.rebuild_web }}
+          REBUILD_FULL: ${{ steps.meta.outputs.rebuild_full }}
+          REBUILD_CLI: ${{ steps.meta.outputs.rebuild_cli }}
+          REBUILD_AGENTS: ${{ steps.meta.outputs.rebuild_agents }}
+        run: |
+          set -euo pipefail
+          resolve_stable() {
+            local key="$1" flavor="$2" needed="$3"
+            if [[ "${ANY_REBUILD}" != "true" || "${needed}" != "true" ]]; then
+              printf '%s=\n' "${key}" >> "$GITHUB_OUTPUT"
+              return 0
+            fi
+            local digest
+            digest="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${IMAGE_PREFIX}/${flavor}:stable")"
+            if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "failed to resolve immutable :stable digest for ${IMAGE_PREFIX}/${flavor}:stable" >&2
+              exit 1
+            fi
+            printf '%s=%s/%s@%s\n' "${key}" "${IMAGE_PREFIX}" "${flavor}" "${digest}" >> "$GITHUB_OUTPUT"
+          }
+
+          need_base="false"
+          if [[ "${REBUILD_BASE}" != "true" && ( "${REBUILD_GO}" == "true" || "${REBUILD_RUST}" == "true" || "${REBUILD_WEB}" == "true" || "${REBUILD_FULL}" == "true" ) ]]; then
+            need_base="true"
+          fi
+          need_go="false"
+          if [[ "${REBUILD_GO}" != "true" && "${REBUILD_FULL}" == "true" ]]; then
+            need_go="true"
+          fi
+          need_rust="false"
+          if [[ "${REBUILD_RUST}" != "true" && "${REBUILD_FULL}" == "true" ]]; then
+            need_rust="true"
+          fi
+          need_web="false"
+          if [[ "${REBUILD_WEB}" != "true" && "${REBUILD_FULL}" == "true" ]]; then
+            need_web="true"
+          fi
+          need_full="false"
+          if [[ "${REBUILD_FULL}" != "true" && "${REBUILD_CLI}" == "true" ]]; then
+            need_full="true"
+          fi
+          need_cli="false"
+          if [[ "${REBUILD_CLI}" != "true" && "${REBUILD_AGENTS}" == "true" ]]; then
+            need_cli="true"
+          fi
+
+          resolve_stable "parent_base_ref" "base" "${need_base}"
+          resolve_stable "parent_go_ref" "dev-go" "${need_go}"
+          resolve_stable "parent_rust_ref" "dev-rust" "${need_rust}"
+          resolve_stable "parent_web_ref" "dev-web" "${need_web}"
+          resolve_stable "parent_full_ref" "dev-full" "${need_full}"
+          resolve_stable "parent_cli_ref" "dev-cli" "${need_cli}"
+
+  # ---------------------------------------------------------------------------
+  # Tier 1: base
+  # ---------------------------------------------------------------------------
+  build-base:
+    needs: prepare
+    if: needs.prepare.outputs.rebuild_base == 'true'
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: images/base/Containerfile
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            DEBIAN_IMAGE=${{ needs.prepare.outputs.debian_image }}
+            SNAPSHOT_URL=${{ needs.prepare.outputs.snapshot_url }}
+          outputs: type=image,name=${{ needs.prepare.outputs.image_prefix }}/base,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=base-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=base-${{ matrix.arch }}
+      - name: Save architecture digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf '%s\n' "${DIGEST}" > digest.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-base-${{ matrix.arch }}
+          path: digest.txt
+          retention-days: 1
+
+  manifest-base:
+    needs: [prepare, build-base]
+    if: needs.prepare.outputs.rebuild_base == 'true'
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.merge.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-base-*
+          path: digests
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: merge
+        env:
+          IMAGE_PREFIX: ${{ needs.prepare.outputs.image_prefix }}
+          CAND_TAG: ${{ needs.prepare.outputs.cand_tag }}
+        run: |
+          set -euo pipefail
+          AMD64_DIGEST="$(cat digests/digest-base-amd64/digest.txt)"
+          ARM64_DIGEST="$(cat digests/digest-base-arm64/digest.txt)"
+          [[ "${AMD64_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "${ARM64_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker buildx imagetools create \
+            -t "${IMAGE_PREFIX}/base:${CAND_TAG}" \
+            "${IMAGE_PREFIX}/base@${AMD64_DIGEST}" \
+            "${IMAGE_PREFIX}/base@${ARM64_DIGEST}"
+          DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${IMAGE_PREFIX}/base:${CAND_TAG}")"
+          [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'digest=%s\n' "${DIGEST}" >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------------------
+  # Tier 2a: dev-go, dev-rust, dev-web (parallel)
+  # ---------------------------------------------------------------------------
+  build-dev-go:
+    needs: [prepare, manifest-base]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      (needs.manifest-base.result == 'success' || (needs.prepare.outputs.rebuild_base != 'true' && needs.manifest-base.result == 'skipped')) &&
+      needs.prepare.outputs.rebuild_go == 'true'
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: images/dev-go/Containerfile
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            BASE_IMAGE=${{ needs.manifest-base.outputs.digest != '' && format('{0}/base@{1}', needs.prepare.outputs.image_prefix, needs.manifest-base.outputs.digest) || needs.prepare.outputs.parent_base_ref }}
+            SNAPSHOT_URL=${{ needs.prepare.outputs.snapshot_url }}
+            GO_VERSION=${{ needs.prepare.outputs.go_version }}
+            GO_AMD64_SHA256=${{ needs.prepare.outputs.go_amd64_sha256 }}
+            GO_ARM64_SHA256=${{ needs.prepare.outputs.go_arm64_sha256 }}
+            GOPLS_VERSION=${{ needs.prepare.outputs.gopls_version }}
+            GOPLS_ZIP_SHA256=${{ needs.prepare.outputs.gopls_zip_sha256 }}
+          outputs: type=image,name=${{ needs.prepare.outputs.image_prefix }}/dev-go,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=dev-go-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=dev-go-${{ matrix.arch }}
+      - name: Save architecture digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf '%s\n' "${DIGEST}" > digest.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-dev-go-${{ matrix.arch }}
+          path: digest.txt
+          retention-days: 1
+
+  manifest-dev-go:
+    needs: [prepare, build-dev-go]
+    if: needs.prepare.outputs.rebuild_go == 'true'
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.merge.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-dev-go-*
+          path: digests
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: merge
+        env:
+          IMAGE_PREFIX: ${{ needs.prepare.outputs.image_prefix }}
+          CAND_TAG: ${{ needs.prepare.outputs.cand_tag }}
+        run: |
+          set -euo pipefail
+          AMD64_DIGEST="$(cat digests/digest-dev-go-amd64/digest.txt)"
+          ARM64_DIGEST="$(cat digests/digest-dev-go-arm64/digest.txt)"
+          [[ "${AMD64_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "${ARM64_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker buildx imagetools create \
+            -t "${IMAGE_PREFIX}/dev-go:${CAND_TAG}" \
+            "${IMAGE_PREFIX}/dev-go@${AMD64_DIGEST}" \
+            "${IMAGE_PREFIX}/dev-go@${ARM64_DIGEST}"
+          DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${IMAGE_PREFIX}/dev-go:${CAND_TAG}")"
+          [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'digest=%s\n' "${DIGEST}" >> "$GITHUB_OUTPUT"
+
+  build-dev-rust:
+    needs: [prepare, manifest-base]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      (needs.manifest-base.result == 'success' || (needs.prepare.outputs.rebuild_base != 'true' && needs.manifest-base.result == 'skipped')) &&
+      needs.prepare.outputs.rebuild_rust == 'true'
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: images/dev-rust/Containerfile
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            BASE_IMAGE=${{ needs.manifest-base.outputs.digest != '' && format('{0}/base@{1}', needs.prepare.outputs.image_prefix, needs.manifest-base.outputs.digest) || needs.prepare.outputs.parent_base_ref }}
+            SNAPSHOT_URL=${{ needs.prepare.outputs.snapshot_url }}
+            RUST_VERSION=${{ needs.prepare.outputs.rust_version }}
+            RUST_AMD64_SHA256=${{ needs.prepare.outputs.rust_amd64_sha256 }}
+            RUST_ARM64_SHA256=${{ needs.prepare.outputs.rust_arm64_sha256 }}
+          outputs: type=image,name=${{ needs.prepare.outputs.image_prefix }}/dev-rust,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=dev-rust-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=dev-rust-${{ matrix.arch }}
+      - name: Save architecture digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf '%s\n' "${DIGEST}" > digest.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-dev-rust-${{ matrix.arch }}
+          path: digest.txt
+          retention-days: 1
+
+  manifest-dev-rust:
+    needs: [prepare, build-dev-rust]
+    if: needs.prepare.outputs.rebuild_rust == 'true'
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.merge.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-dev-rust-*
+          path: digests
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: merge
+        env:
+          IMAGE_PREFIX: ${{ needs.prepare.outputs.image_prefix }}
+          CAND_TAG: ${{ needs.prepare.outputs.cand_tag }}
+        run: |
+          set -euo pipefail
+          AMD64_DIGEST="$(cat digests/digest-dev-rust-amd64/digest.txt)"
+          ARM64_DIGEST="$(cat digests/digest-dev-rust-arm64/digest.txt)"
+          [[ "${AMD64_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "${ARM64_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker buildx imagetools create \
+            -t "${IMAGE_PREFIX}/dev-rust:${CAND_TAG}" \
+            "${IMAGE_PREFIX}/dev-rust@${AMD64_DIGEST}" \
+            "${IMAGE_PREFIX}/dev-rust@${ARM64_DIGEST}"
+          DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${IMAGE_PREFIX}/dev-rust:${CAND_TAG}")"
+          [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'digest=%s\n' "${DIGEST}" >> "$GITHUB_OUTPUT"
+
+  build-dev-web:
+    needs: [prepare, manifest-base]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      (needs.manifest-base.result == 'success' || (needs.prepare.outputs.rebuild_base != 'true' && needs.manifest-base.result == 'skipped')) &&
+      needs.prepare.outputs.rebuild_web == 'true'
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: images/dev-web/Containerfile
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            BASE_IMAGE=${{ needs.manifest-base.outputs.digest != '' && format('{0}/base@{1}', needs.prepare.outputs.image_prefix, needs.manifest-base.outputs.digest) || needs.prepare.outputs.parent_base_ref }}
+            SNAPSHOT_URL=${{ needs.prepare.outputs.snapshot_url }}
+            NODE_VERSION=${{ needs.prepare.outputs.node_version }}
+            NODE_AMD64_SHA256=${{ needs.prepare.outputs.node_amd64_sha256 }}
+            NODE_ARM64_SHA256=${{ needs.prepare.outputs.node_arm64_sha256 }}
+            UV_VERSION=${{ needs.prepare.outputs.uv_version }}
+            UV_AMD64_SHA256=${{ needs.prepare.outputs.uv_amd64_sha256 }}
+            UV_ARM64_SHA256=${{ needs.prepare.outputs.uv_arm64_sha256 }}
+          outputs: type=image,name=${{ needs.prepare.outputs.image_prefix }}/dev-web,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=dev-web-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=dev-web-${{ matrix.arch }}
+      - name: Save architecture digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf '%s\n' "${DIGEST}" > digest.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-dev-web-${{ matrix.arch }}
+          path: digest.txt
+          retention-days: 1
+
+  manifest-dev-web:
+    needs: [prepare, build-dev-web]
+    if: needs.prepare.outputs.rebuild_web == 'true'
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.merge.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-dev-web-*
+          path: digests
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: merge
+        env:
+          IMAGE_PREFIX: ${{ needs.prepare.outputs.image_prefix }}
+          CAND_TAG: ${{ needs.prepare.outputs.cand_tag }}
+        run: |
+          set -euo pipefail
+          AMD64_DIGEST="$(cat digests/digest-dev-web-amd64/digest.txt)"
+          ARM64_DIGEST="$(cat digests/digest-dev-web-arm64/digest.txt)"
+          [[ "${AMD64_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "${ARM64_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker buildx imagetools create \
+            -t "${IMAGE_PREFIX}/dev-web:${CAND_TAG}" \
+            "${IMAGE_PREFIX}/dev-web@${AMD64_DIGEST}" \
+            "${IMAGE_PREFIX}/dev-web@${ARM64_DIGEST}"
+          DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${IMAGE_PREFIX}/dev-web:${CAND_TAG}")"
+          [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'digest=%s\n' "${DIGEST}" >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------------------
+  # Tier 2b: dev-full
+  # ---------------------------------------------------------------------------
+  build-dev-full:
+    needs: [prepare, manifest-base, manifest-dev-go, manifest-dev-rust, manifest-dev-web]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      (needs.manifest-base.result == 'success' || (needs.prepare.outputs.rebuild_base != 'true' && needs.manifest-base.result == 'skipped')) &&
+      (needs.manifest-dev-go.result == 'success' || (needs.prepare.outputs.rebuild_go != 'true' && needs.manifest-dev-go.result == 'skipped')) &&
+      (needs.manifest-dev-rust.result == 'success' || (needs.prepare.outputs.rebuild_rust != 'true' && needs.manifest-dev-rust.result == 'skipped')) &&
+      (needs.manifest-dev-web.result == 'success' || (needs.prepare.outputs.rebuild_web != 'true' && needs.manifest-dev-web.result == 'skipped')) &&
+      needs.prepare.outputs.rebuild_full == 'true'
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: images/dev-full/Containerfile
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            BASE_IMAGE=${{ needs.manifest-base.outputs.digest != '' && format('{0}/base@{1}', needs.prepare.outputs.image_prefix, needs.manifest-base.outputs.digest) || needs.prepare.outputs.parent_base_ref }}
+            GO_IMAGE=${{ needs.manifest-dev-go.outputs.digest != '' && format('{0}/dev-go@{1}', needs.prepare.outputs.image_prefix, needs.manifest-dev-go.outputs.digest) || needs.prepare.outputs.parent_go_ref }}
+            RUST_IMAGE=${{ needs.manifest-dev-rust.outputs.digest != '' && format('{0}/dev-rust@{1}', needs.prepare.outputs.image_prefix, needs.manifest-dev-rust.outputs.digest) || needs.prepare.outputs.parent_rust_ref }}
+            WEB_IMAGE=${{ needs.manifest-dev-web.outputs.digest != '' && format('{0}/dev-web@{1}', needs.prepare.outputs.image_prefix, needs.manifest-dev-web.outputs.digest) || needs.prepare.outputs.parent_web_ref }}
+            SNAPSHOT_URL=${{ needs.prepare.outputs.snapshot_url }}
+          outputs: type=image,name=${{ needs.prepare.outputs.image_prefix }}/dev-full,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=dev-full-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=dev-full-${{ matrix.arch }}
+      - name: Save architecture digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf '%s\n' "${DIGEST}" > digest.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-dev-full-${{ matrix.arch }}
+          path: digest.txt
+          retention-days: 1
+
+  manifest-dev-full:
+    needs: [prepare, build-dev-full]
+    if: needs.prepare.outputs.rebuild_full == 'true'
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.merge.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-dev-full-*
+          path: digests
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: merge
+        env:
+          IMAGE_PREFIX: ${{ needs.prepare.outputs.image_prefix }}
+          CAND_TAG: ${{ needs.prepare.outputs.cand_tag }}
+        run: |
+          set -euo pipefail
+          AMD64_DIGEST="$(cat digests/digest-dev-full-amd64/digest.txt)"
+          ARM64_DIGEST="$(cat digests/digest-dev-full-arm64/digest.txt)"
+          [[ "${AMD64_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "${ARM64_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker buildx imagetools create \
+            -t "${IMAGE_PREFIX}/dev-full:${CAND_TAG}" \
+            "${IMAGE_PREFIX}/dev-full@${AMD64_DIGEST}" \
+            "${IMAGE_PREFIX}/dev-full@${ARM64_DIGEST}"
+          DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${IMAGE_PREFIX}/dev-full:${CAND_TAG}")"
+          [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'digest=%s\n' "${DIGEST}" >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------------------
+  # Tier 3: dev-cli and dev-agents
+  # ---------------------------------------------------------------------------
+  build-dev-cli:
+    needs: [prepare, manifest-dev-full]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      (needs.manifest-dev-full.result == 'success' || (needs.prepare.outputs.rebuild_full != 'true' && needs.manifest-dev-full.result == 'skipped')) &&
+      needs.prepare.outputs.rebuild_cli == 'true'
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: images/dev-cli/Containerfile
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            BASE_IMAGE=${{ needs.manifest-dev-full.outputs.digest != '' && format('{0}/dev-full@{1}', needs.prepare.outputs.image_prefix, needs.manifest-dev-full.outputs.digest) || needs.prepare.outputs.parent_full_ref }}
+            GH_VERSION=${{ needs.prepare.outputs.gh_version }}
+            GH_AMD64_SHA256=${{ needs.prepare.outputs.gh_amd64_sha256 }}
+            GH_ARM64_SHA256=${{ needs.prepare.outputs.gh_arm64_sha256 }}
+          outputs: type=image,name=${{ needs.prepare.outputs.image_prefix }}/dev-cli,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=dev-cli-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=dev-cli-${{ matrix.arch }}
+      - name: Save architecture digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf '%s\n' "${DIGEST}" > digest.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-dev-cli-${{ matrix.arch }}
+          path: digest.txt
+          retention-days: 1
+
+  manifest-dev-cli:
+    needs: [prepare, build-dev-cli]
+    if: needs.prepare.outputs.rebuild_cli == 'true'
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.merge.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-dev-cli-*
+          path: digests
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: merge
+        env:
+          IMAGE_PREFIX: ${{ needs.prepare.outputs.image_prefix }}
+          CAND_TAG: ${{ needs.prepare.outputs.cand_tag }}
+        run: |
+          set -euo pipefail
+          AMD64_DIGEST="$(cat digests/digest-dev-cli-amd64/digest.txt)"
+          ARM64_DIGEST="$(cat digests/digest-dev-cli-arm64/digest.txt)"
+          [[ "${AMD64_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "${ARM64_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker buildx imagetools create \
+            -t "${IMAGE_PREFIX}/dev-cli:${CAND_TAG}" \
+            "${IMAGE_PREFIX}/dev-cli@${AMD64_DIGEST}" \
+            "${IMAGE_PREFIX}/dev-cli@${ARM64_DIGEST}"
+          DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${IMAGE_PREFIX}/dev-cli:${CAND_TAG}")"
+          [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'digest=%s\n' "${DIGEST}" >> "$GITHUB_OUTPUT"
+
+  build-dev-agents:
+    needs: [prepare, manifest-dev-cli]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      (needs.manifest-dev-cli.result == 'success' || (needs.prepare.outputs.rebuild_cli != 'true' && needs.manifest-dev-cli.result == 'skipped')) &&
+      needs.prepare.outputs.rebuild_agents == 'true'
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: images/dev-agents/Containerfile
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            BASE_IMAGE=${{ needs.manifest-dev-cli.outputs.digest != '' && format('{0}/dev-cli@{1}', needs.prepare.outputs.image_prefix, needs.manifest-dev-cli.outputs.digest) || needs.prepare.outputs.parent_cli_ref }}
+            AGENTS_LOCK_SHA256=${{ needs.prepare.outputs.agents_lock_sha256 }}
+          outputs: type=image,name=${{ needs.prepare.outputs.image_prefix }}/dev-agents,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=dev-agents-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=dev-agents-${{ matrix.arch }}
+      - name: Save architecture digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf '%s\n' "${DIGEST}" > digest.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-dev-agents-${{ matrix.arch }}
+          path: digest.txt
+          retention-days: 1
+
+  manifest-dev-agents:
+    needs: [prepare, build-dev-agents]
+    if: needs.prepare.outputs.rebuild_agents == 'true'
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.merge.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-dev-agents-*
+          path: digests
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: merge
+        env:
+          IMAGE_PREFIX: ${{ needs.prepare.outputs.image_prefix }}
+          CAND_TAG: ${{ needs.prepare.outputs.cand_tag }}
+        run: |
+          set -euo pipefail
+          AMD64_DIGEST="$(cat digests/digest-dev-agents-amd64/digest.txt)"
+          ARM64_DIGEST="$(cat digests/digest-dev-agents-arm64/digest.txt)"
+          [[ "${AMD64_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "${ARM64_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker buildx imagetools create \
+            -t "${IMAGE_PREFIX}/dev-agents:${CAND_TAG}" \
+            "${IMAGE_PREFIX}/dev-agents@${AMD64_DIGEST}" \
+            "${IMAGE_PREFIX}/dev-agents@${ARM64_DIGEST}"
+          DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${IMAGE_PREFIX}/dev-agents:${CAND_TAG}")"
+          [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'digest=%s\n' "${DIGEST}" >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------------------
+  # Smoke Test Gate on BOTH linux/amd64 and linux/arm64 under rungvx systrap
+  # ---------------------------------------------------------------------------
+  smoke-rungvx:
+    needs:
+      - prepare
+      - manifest-base
+      - manifest-dev-go
+      - manifest-dev-rust
+      - manifest-dev-web
+      - manifest-dev-full
+      - manifest-dev-cli
+      - manifest-dev-agents
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.any_rebuild == 'true' &&
+      (needs.manifest-base.result == 'success' || (needs.prepare.outputs.rebuild_base != 'true' && needs.manifest-base.result == 'skipped')) &&
+      (needs.manifest-dev-go.result == 'success' || (needs.prepare.outputs.rebuild_go != 'true' && needs.manifest-dev-go.result == 'skipped')) &&
+      (needs.manifest-dev-rust.result == 'success' || (needs.prepare.outputs.rebuild_rust != 'true' && needs.manifest-dev-rust.result == 'skipped')) &&
+      (needs.manifest-dev-web.result == 'success' || (needs.prepare.outputs.rebuild_web != 'true' && needs.manifest-dev-web.result == 'skipped')) &&
+      (needs.manifest-dev-full.result == 'success' || (needs.prepare.outputs.rebuild_full != 'true' && needs.manifest-dev-full.result == 'skipped')) &&
+      (needs.manifest-dev-cli.result == 'success' || (needs.prepare.outputs.rebuild_cli != 'true' && needs.manifest-dev-cli.result == 'skipped')) &&
+      (needs.manifest-dev-agents.result == 'success' || (needs.prepare.outputs.rebuild_agents != 'true' && needs.manifest-dev-agents.result == 'skipped'))
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+
+      - name: Install and verify pinned rungvx (SHA256SUMS + SLSA v1)
+        env:
+          ARCH: ${{ matrix.arch }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          DL_DIR="${RUNNER_TEMP}/rungvx-dl"
+          BIN_DIR="${RUNNER_TEMP}/rungvx-bin"
+          mkdir -p "${DL_DIR}" "${BIN_DIR}"
+          cd "${DL_DIR}"
+
+          ARCHIVE="rungvx-${RUNGVX_VERSION}-linux-${ARCH}.tar.gz"
+          BUNDLE="rungvx-${RUNGVX_VERSION}.sigstore.json"
+          BASE_URL="https://github.com/gfire-sigs/gvx/releases/download/${RUNGVX_VERSION}"
+
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 5 --retry-delay 2 --retry-all-errors \
+            -o "${ARCHIVE}" -- "${BASE_URL}/${ARCHIVE}"
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 5 --retry-delay 2 --retry-all-errors \
+            -o SHA256SUMS -- "${BASE_URL}/SHA256SUMS"
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 5 --retry-delay 2 --retry-all-errors \
+            -o "${BUNDLE}" -- "${BASE_URL}/${BUNDLE}"
+
+          # 1. Verify exact SHA256SUMS entry for the downloaded archive.
+          MATCHES="$(grep -F "  ${ARCHIVE}" SHA256SUMS | awk -v f="${ARCHIVE}" 'NF==2 && $2==f {print $1}' || true)"
+          if [[ "$(printf '%s\n' "${MATCHES}" | grep -c .)" -ne 1 ]]; then
+            echo "expected exactly one exact SHA256SUMS entry for ${ARCHIVE}" >&2
+            exit 1
+          fi
+          EXPECTED_SHA="${MATCHES}"
+          if [[ ! "${EXPECTED_SHA}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "invalid SHA256SUMS digest for ${ARCHIVE}: ${EXPECTED_SHA}" >&2
+            exit 1
+          fi
+          ACTUAL_SHA="$(sha256sum "${ARCHIVE}" | awk '{print $1}')"
+          if [[ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]]; then
+            echo "SHA-256 mismatch for ${ARCHIVE}: expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}" >&2
+            exit 1
+          fi
+
+          # 2. Verify SLSA v1 provenance bundle pinned to gfire-sigs/gvx release workflow and tag.
+          ATTEST_JSON="$(gh attestation verify "${ARCHIVE}" \
+            --bundle "${BUNDLE}" \
+            --repo "gfire-sigs/gvx" \
+            --signer-workflow "gfire-sigs/gvx/.github/workflows/release.yml" \
+            --cert-oidc-issuer "https://token.actions.githubusercontent.com" \
+            --predicate-type "https://slsa.dev/provenance/v1" \
+            --deny-self-hosted-runners \
+            --format json)"
+
+          printf '%s\n' "${ATTEST_JSON}" | jq -e \
+            --arg ref "refs/tags/${RUNGVX_VERSION}" \
+            --arg uri "https://github.com/gfire-sigs/gvx" \
+            'type == "array" and length >= 1 and all(.[]; .verificationResult.signature.certificate | (.sourceRepositoryRef == $ref and .sourceRepositoryURI == $uri and .runnerEnvironment == "github-hosted"))' \
+            >/dev/null
+
+          mkdir -p "${DL_DIR}/extract"
+          tar --no-same-owner --no-same-permissions -C "${DL_DIR}/extract" -xzf "${ARCHIVE}"
+          FOUND_BIN="$(find "${DL_DIR}/extract" -type f -name rungvx -print -quit)"
+          if [[ -z "${FOUND_BIN}" ]]; then
+            echo "rungvx binary not found inside ${ARCHIVE}" >&2
+            exit 1
+          fi
+          install -m 0755 "${FOUND_BIN}" "${BIN_DIR}/rungvx"
+          "${BIN_DIR}/rungvx" --version
+
+      - name: Log in to GHCR for candidate pull
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run rungvx systrap smoke checks against rebuilt candidates
+        env:
+          IMAGE_PREFIX: ${{ needs.prepare.outputs.image_prefix }}
+          DIGEST_BASE: ${{ needs.manifest-base.outputs.digest }}
+          DIGEST_GO: ${{ needs.manifest-dev-go.outputs.digest }}
+          DIGEST_RUST: ${{ needs.manifest-dev-rust.outputs.digest }}
+          DIGEST_WEB: ${{ needs.manifest-dev-web.outputs.digest }}
+          DIGEST_FULL: ${{ needs.manifest-dev-full.outputs.digest }}
+          DIGEST_CLI: ${{ needs.manifest-dev-cli.outputs.digest }}
+          DIGEST_AGENTS: ${{ needs.manifest-dev-agents.outputs.digest }}
+        run: |
+          set -euo pipefail
+          RUNGVX_BIN="${RUNNER_TEMP}/rungvx-bin/rungvx"
+          CACHE_DIR="${RUNNER_TEMP}/gvx-cache"
+          mkdir -p "${CACHE_DIR}"
+
+          run_smoke() {
+            local flavor="$1"
+            local digest="$2"
+            if [[ -z "${digest}" ]]; then
+              return 0
+            fi
+            bash scripts/smoke-rungvx.sh \
+              --rungvx "${RUNGVX_BIN}" \
+              --cache-dir "${CACHE_DIR}" \
+              --image "${IMAGE_PREFIX}/${flavor}@${digest}" \
+              --flavor "${flavor}"
+          }
+
+          run_smoke "base" "${DIGEST_BASE}"
+          run_smoke "dev-go" "${DIGEST_GO}"
+          run_smoke "dev-rust" "${DIGEST_RUST}"
+          run_smoke "dev-web" "${DIGEST_WEB}"
+          run_smoke "dev-full" "${DIGEST_FULL}"
+          run_smoke "dev-cli" "${DIGEST_CLI}"
+          run_smoke "dev-agents" "${DIGEST_AGENTS}"
+
+  # ---------------------------------------------------------------------------
+  # Promote Passing Candidates -> :stable-YYYYMMDD + :stable, Attest, and Prune
+  # ---------------------------------------------------------------------------
+  promote:
+    needs:
+      - prepare
+      - manifest-base
+      - manifest-dev-go
+      - manifest-dev-rust
+      - manifest-dev-web
+      - manifest-dev-full
+      - manifest-dev-cli
+      - manifest-dev-agents
+      - smoke-rungvx
+    if: always() && needs.smoke-rungvx.result == 'success'
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Promote verified candidates to immutable and floating stable tags
+        env:
+          IMAGE_PREFIX: ${{ needs.prepare.outputs.image_prefix }}
+          STABLE_DATE_TAG: ${{ needs.prepare.outputs.stable_date_tag }}
+          DIGEST_BASE: ${{ needs.manifest-base.outputs.digest }}
+          DIGEST_GO: ${{ needs.manifest-dev-go.outputs.digest }}
+          DIGEST_RUST: ${{ needs.manifest-dev-rust.outputs.digest }}
+          DIGEST_WEB: ${{ needs.manifest-dev-web.outputs.digest }}
+          DIGEST_FULL: ${{ needs.manifest-dev-full.outputs.digest }}
+          DIGEST_CLI: ${{ needs.manifest-dev-cli.outputs.digest }}
+          DIGEST_AGENTS: ${{ needs.manifest-dev-agents.outputs.digest }}
+        run: |
+          set -euo pipefail
+          promote_image() {
+            local flavor="$1"
+            local digest="$2"
+            if [[ -z "${digest}" ]]; then
+              return 0
+            fi
+            docker buildx imagetools create \
+              -t "${IMAGE_PREFIX}/${flavor}:${STABLE_DATE_TAG}" \
+              -t "${IMAGE_PREFIX}/${flavor}:stable" \
+              "${IMAGE_PREFIX}/${flavor}@${digest}"
+            echo "Promoted ${IMAGE_PREFIX}/${flavor}@${digest} -> :${STABLE_DATE_TAG}, :stable"
+          }
+
+          promote_image "base" "${DIGEST_BASE}"
+          promote_image "dev-go" "${DIGEST_GO}"
+          promote_image "dev-rust" "${DIGEST_RUST}"
+          promote_image "dev-web" "${DIGEST_WEB}"
+          promote_image "dev-full" "${DIGEST_FULL}"
+          promote_image "dev-cli" "${DIGEST_CLI}"
+          promote_image "dev-agents" "${DIGEST_AGENTS}"
+
+      - name: Attest base provenance
+        if: needs.manifest-base.outputs.digest != ''
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-name: ${{ needs.prepare.outputs.image_prefix }}/base
+          subject-digest: ${{ needs.manifest-base.outputs.digest }}
+          push-to-registry: true
+
+      - name: Attest dev-go provenance
+        if: needs.manifest-dev-go.outputs.digest != ''
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-name: ${{ needs.prepare.outputs.image_prefix }}/dev-go
+          subject-digest: ${{ needs.manifest-dev-go.outputs.digest }}
+          push-to-registry: true
+
+      - name: Attest dev-rust provenance
+        if: needs.manifest-dev-rust.outputs.digest != ''
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-name: ${{ needs.prepare.outputs.image_prefix }}/dev-rust
+          subject-digest: ${{ needs.manifest-dev-rust.outputs.digest }}
+          push-to-registry: true
+
+      - name: Attest dev-web provenance
+        if: needs.manifest-dev-web.outputs.digest != ''
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-name: ${{ needs.prepare.outputs.image_prefix }}/dev-web
+          subject-digest: ${{ needs.manifest-dev-web.outputs.digest }}
+          push-to-registry: true
+
+      - name: Attest dev-full provenance
+        if: needs.manifest-dev-full.outputs.digest != ''
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-name: ${{ needs.prepare.outputs.image_prefix }}/dev-full
+          subject-digest: ${{ needs.manifest-dev-full.outputs.digest }}
+          push-to-registry: true
+
+      - name: Attest dev-cli provenance
+        if: needs.manifest-dev-cli.outputs.digest != ''
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-name: ${{ needs.prepare.outputs.image_prefix }}/dev-cli
+          subject-digest: ${{ needs.manifest-dev-cli.outputs.digest }}
+          push-to-registry: true
+
+      - name: Attest dev-agents provenance
+        if: needs.manifest-dev-agents.outputs.digest != ''
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-name: ${{ needs.prepare.outputs.image_prefix }}/dev-agents
+          subject-digest: ${{ needs.manifest-dev-agents.outputs.digest }}
+          push-to-registry: true
+
+      - name: Prune candidate tags older than 7 days
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FULL_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime as dt
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import urllib.parse
+
+          owner, repo = [part.lower() for part in os.environ["FULL_REPO"].split("/", 1)]
+          cutoff = dt.datetime.now(dt.timezone.utc).date() - dt.timedelta(days=7)
+          cand_re = re.compile(r"^cand-(\d{8})$")
+          flavors = ["base", "dev-go", "dev-rust", "dev-web", "dev-full", "dev-cli", "dev-agents"]
+
+          def api_get(path):
+              proc = subprocess.run(
+                  ["gh", "api", "--paginate", "--slurp", path],
+                  capture_output=True,
+                  text=True,
+              )
+              if proc.returncode != 0:
+                  return None, proc.stderr.strip()
+              pages = json.loads(proc.stdout)
+              return [item for page in pages for item in page], ""
+
+          for flavor in flavors:
+              pkg = urllib.parse.quote(f"{repo}/{flavor}", safe="")
+              prefix = None
+              versions = None
+              errors = []
+              for scope in ("orgs", "users"):
+                  candidate_prefix = f"/{scope}/{owner}/packages/container/{pkg}/versions"
+                  data, err = api_get(candidate_prefix)
+                  if data is not None:
+                      prefix = candidate_prefix
+                      versions = data
+                      break
+                  errors.append(f"{scope}: {err}")
+              if versions is None or not prefix:
+                  print(f"[prune] skipped {flavor} ({'; '.join(errors)})", file=sys.stderr)
+                  continue
+              for ver in versions:
+                  tags = ((ver.get("metadata") or {}).get("container") or {}).get("tags") or []
+                  if not tags:
+                      continue
+                  # Only delete versions whose tags are exclusively expired cand-YYYYMMDD tags.
+                  if not all(cand_re.match(t) for t in tags):
+                      continue
+                  dates = [dt.datetime.strptime(cand_re.match(t).group(1), "%Y%m%d").date() for t in tags]
+                  if all(d < cutoff for d in dates):
+                      vid = ver["id"]
+                      res = subprocess.run(
+                          ["gh", "api", "-X", "DELETE", f"{prefix}/{vid}"],
+                          capture_output=True,
+                          text=True,
+                      )
+                      if res.returncode == 0:
+                          print(f"[prune] deleted {flavor} version {vid} (tags={tags})")
+                      else:
+                          print(
+                              f"[prune] failed deleting {flavor} version {vid} (rc={res.returncode}): {res.stderr.strip()}",
+                              file=sys.stderr,
+                          )
+          PY
